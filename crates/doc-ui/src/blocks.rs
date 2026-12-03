@@ -1488,7 +1488,7 @@ pub fn show_hooks(ui: &mut Ui, id: Id, text: &mut String, hint: &str, hooks: Hoo
             }
         }
         if st.active {
-            let (paste_text, ctrl_v) = ui.input(|i| {
+            let (paste_text, ctrl_v, event_image) = ui.input(|i| {
                 let t = i.events.iter().find_map(|e| match e {
                     egui::Event::Paste(t) => Some(t.clone()),
                     _ => None,
@@ -1496,12 +1496,22 @@ pub fn show_hooks(ui: &mut Ui, id: Id, text: &mut String, hint: &str, hooks: Hoo
                 let v = i.events.iter().any(|e| {
                     matches!(e, egui::Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if m.command && !m.shift)
                 });
-                (t, v)
+                // egui 0.37: Ctrl+V con solo una imagen en el portapapeles llega como `PasteImage`
+                // (sin `Paste` ni la tecla V).
+                let img = i.events.iter().find_map(|e| match e {
+                    egui::Event::PasteImage(img) => Some(crate::image_store::PastedImage {
+                        width: img.size[0],
+                        height: img.size[1],
+                        rgba: img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect(),
+                    }),
+                    _ => None,
+                });
+                (t, v, img)
             });
             // Si hay texto, gana el texto (Word, la web…); una imagen sola se guarda.
             if paste_text.as_deref().is_none_or(|t| t.trim().is_empty())
-                && (paste_text.is_some() || ctrl_v)
-                && let Some(img) = hooks.paste.as_ref().and_then(|p| p.image())
+                && (paste_text.is_some() || ctrl_v || event_image.is_some())
+                && let Some(img) = event_image.or_else(|| hooks.paste.as_ref().and_then(|p| p.image()))
             {
                 match store.save_pasted(&img) {
                     Ok(rel) => inserts

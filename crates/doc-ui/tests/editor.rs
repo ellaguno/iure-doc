@@ -611,6 +611,24 @@ fn pasting_an_image_saves_it_and_inserts_its_own_block() {
     assert!(rel.starts_with("img/imagen-") && dir.path().join(rel).is_file(), "{rel}");
 }
 
+/// Regresión (2026-12-03): con egui 0.37, Ctrl+V con solo una imagen en el portapapeles llega como
+/// `Event::PasteImage` (sin `Paste` ni la tecla V) y la imagen no se pegaba.
+#[test]
+fn pasting_an_image_event_from_egui_saves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = image_harness("Antes\n", dir.path().to_path_buf());
+    block_cursor_at(&mut h, 5);
+    let img = egui::ColorImage::new([5, 2], vec![egui::Color32::from_rgb(10, 120, 200); 10]);
+    h.event(egui::Event::PasteImage(std::sync::Arc::new(img)));
+    h.run_steps(3);
+    let t = h.state().text.clone();
+    assert!(t.starts_with("Antes\n\n![imagen](img/imagen-"), "en su propio bloque: {t:?}");
+    let rel = t.split("](").nth(1).and_then(|r| r.split(')').next()).unwrap();
+    let saved = image::open(dir.path().join(rel)).unwrap().into_rgba8();
+    assert_eq!((saved.width(), saved.height()), (5, 2), "la imagen del evento, no la del portapapeles");
+    assert_eq!(saved.get_pixel(0, 0).0, [10, 120, 200, 255]);
+}
+
 #[test]
 fn text_in_the_clipboard_wins_over_the_image() {
     let dir = tempfile::tempdir().unwrap();

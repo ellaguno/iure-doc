@@ -1218,8 +1218,8 @@ fn slash_menu_items_can_be_clicked() {
     assert!(h.state().text.starts_with("> [!MINDMAP]"), "{:?}", h.state().text);
 }
 
-/// La barra de formato compartida: cada botón dice qué hace y devuelve su cambio; el subrayado lo
-/// resuelve la app.
+/// La barra de formato compartida: cada botón dice qué hace y devuelve su cambio; el subrayado y la
+/// imagen los resuelve la app.
 #[test]
 fn the_shared_format_bar_reports_what_was_pressed() {
     use iure_doc_ui::toolbar::{self, Pressed, Tool};
@@ -1238,7 +1238,9 @@ fn the_shared_format_bar_reports_what_was_pressed() {
         Vec::new(),
     );
     h.run();
-    for label in ["Negrita (Ctrl+B)", "Cita", "Lista con viñetas", "Lista numerada", "Enlace", "Subrayado"] {
+    for label in
+        ["Negrita (Ctrl+B)", "Cita", "Lista con viñetas", "Lista numerada", "Enlace", "Insertar imagen…", "Subrayado"]
+    {
         h.get_by_label(label).click();
         h.run();
     }
@@ -1250,6 +1252,7 @@ fn the_shared_format_bar_reports_what_was_pressed() {
             Pressed::Edit(iure_doc_ui::ExternalEdit::Line(iure_doc::edit::LineKind::Bullet)),
             Pressed::Edit(iure_doc_ui::ExternalEdit::Line(iure_doc::edit::LineKind::Ordered)),
             Pressed::Edit(iure_doc_ui::ExternalEdit::Link),
+            Pressed::Other(Tool::Image),
             Pressed::Other(Tool::Underline),
         ]
     );

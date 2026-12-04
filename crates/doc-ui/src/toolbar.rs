@@ -32,6 +32,8 @@ pub enum Tool {
     CodeBlock,
     Rule,
     Link,
+    /// Imagen: elegirla del disco lo resuelve la app ([`Pressed::Other`]).
+    Image,
     Table,
     Diagram,
     /// Una separación entre grupos.
@@ -61,6 +63,7 @@ pub const FULL: &[Tool] = &[
     Tool::Rule,
     Tool::Separator,
     Tool::Link,
+    Tool::Image,
     Tool::Table,
     Tool::Diagram,
 ];
@@ -90,9 +93,9 @@ pub fn tools(ui: &mut Ui, tools: &[Tool]) -> Option<Pressed> {
     for &t in tools {
         match t {
             Tool::Separator => {
-                ui.add_space(4.0);
+                ui.add_space(2.0);
                 ui.separator();
-                ui.add_space(4.0);
+                ui.add_space(2.0);
             }
             Tool::Undo => b(ui, Fmt::Icon(Icon::Undo), pick("Undo (Ctrl+Z)", "Deshacer (Ctrl+Z)"), ed(E::Undo)),
             Tool::Redo => {
@@ -167,6 +170,7 @@ pub fn tools(ui: &mut Ui, tools: &[Tool]) -> Option<Pressed> {
                 ed(E::Insert("\n\n---\n\n".into())),
             ),
             Tool::Link => b(ui, Fmt::Icon(Icon::Hyperlink), pick("Link", "Enlace"), ed(E::Link)),
+            Tool::Image => b(ui, Fmt::Draw(Glyph::Image), pick("Insert image…", "Insertar imagen…"), Pressed::Other(t)),
             Tool::Table => b(
                 ui,
                 Fmt::Draw(Glyph::Table),
@@ -319,6 +323,8 @@ pub enum Glyph {
     Table,
     Diagram,
     Rule,
+    /// Imagen: un marco con un sol y una montaña.
+    Image,
     /// Panel lateral (un recuadro con su columna izquierda).
     Sidebar,
     /// Color del texto: una «A» con una barra de color debajo.
@@ -347,6 +353,14 @@ pub fn draw_glyph(p: &egui::Painter, r: egui::Rect, g: Glyph, ink: egui::Color32
             p.line_segment([at(0.1, 0.4), at(0.9, 0.4)], s);
             p.line_segment([at(0.1, 0.61), at(0.9, 0.61)], s);
             p.line_segment([at(0.5, 0.18), at(0.5, 0.82)], s);
+        }
+        Glyph::Image => {
+            p.rect_stroke(egui::Rect::from_min_max(at(0.08, 0.15), at(0.92, 0.85)), 1.5, s, egui::StrokeKind::Middle);
+            p.circle_stroke(at(0.68, 0.36), r.width() * 0.08, s);
+            p.add(egui::Shape::line(
+                vec![at(0.08, 0.78), at(0.38, 0.45), at(0.6, 0.68), at(0.72, 0.56), at(0.92, 0.76)],
+                s,
+            ));
         }
         Glyph::Diagram => {
             p.rect_stroke(egui::Rect::from_min_max(at(0.05, 0.38), at(0.35, 0.62)), 1.5, s, egui::StrokeKind::Middle);

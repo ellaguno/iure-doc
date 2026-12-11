@@ -285,8 +285,13 @@ fn analyze(text: &str) -> (Vec<Fmt>, Vec<wys::Span>) {
     let mut code_lang: Option<String> = None;
     // Colores y resaltados abiertos: (resaltado, color, dónde empieza el texto).
     let mut paints: Vec<(bool, u32, usize, usize)> = Vec::new();
+    // Tramos de texto corriente: la barra de un escape (`\<`) queda fuera de ellos.
+    let mut texts: Vec<std::ops::Range<usize>> = Vec::new();
     for (ev, r) in Parser::new_ext(text, opts).into_offset_iter() {
         let slice = text.get(r.clone()).unwrap_or("");
+        if matches!(ev, Event::Text(_)) && code_lang.is_none() {
+            texts.push(r.clone());
+        }
         match ev {
             Event::Text(_) if code_lang.is_some() => {
                 let lang = code_lang.as_deref().unwrap_or("");
@@ -579,6 +584,24 @@ fn analyze(text: &str) -> (Vec<Fmt>, Vec<wys::Span>) {
             Event::Html(_) => set(r, &|x| x.marker = true),
             Event::Start(Tag::MetadataBlock(_)) => set(r, &|x| x.marker = true),
             _ => {}
+        }
+    }
+    // Escapes (`\<`, `\*`…): la barra es una marca más (UX-37; dueño 2026-12-11: al responder, lo
+    // citado salía lleno de `\`). Es escape si va justo antes de un texto que empieza con un signo
+    // y ella misma no es texto (en código o en una dirección sí lo es).
+    texts.sort_by_key(|r| r.start);
+    for r in &texts {
+        let Some(bar) = r.start.checked_sub(1) else { continue };
+        let escaped = text.get(r.start..r.end).and_then(|t| t.chars().next());
+        if text.get(bar..r.start) == Some("\\")
+            && escaped.is_some_and(|c| c.is_ascii_punctuation())
+            && f.get(bar).is_some_and(|x| !x.code && !x.marker)
+            && !texts.iter().any(|t| t.start <= bar && bar < t.end)
+        {
+            if let Some(x) = f.get_mut(bar) {
+                inline_marker(x);
+            }
+            spans.push(Span { open: bar..r.start, close: r.start + 1..r.start + 1, kind: Kind::Escape });
         }
     }
     // Enlaces entre notas (`[[nota#título|alias]]`, fuera del código): se ve lo que se lee (el

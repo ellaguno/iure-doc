@@ -32,6 +32,8 @@ pub(crate) enum Kind {
     Wiki,
     /// `<span style="color: …">` y `<mark>`.
     Paint,
+    /// La barra de un escape (`\<`, `\*`): «rodea» el carácter que escapa (sin cierre).
+    Escape,
 }
 
 /// Un par de marcas ocultas y lo que rodean (bytes).
@@ -52,6 +54,9 @@ pub(crate) struct Stretch {
     /// Fin de las marcas de cierre: ahí se está fuera de lo que cierra y de lo que abre.
     pub gap: usize,
     pub heading: bool,
+    /// Dónde empieza su primera barra de escape (`usize::MAX`: ninguna): el cursor no descansa
+    /// entre la barra y lo que escapa.
+    pub escape: usize,
 }
 
 /// Un enlace `[texto](dirección)` bajo el cursor.
@@ -131,13 +136,23 @@ impl Marks {
                 if let Some(s) = stretches.last_mut() {
                     s.home = Self::home_of(text, s, link_end, closes);
                 }
-                stretches.push(Stretch { start: r.start, end: r.end, home: r.start, gap: r.start, heading: false });
+                stretches.push(Stretch {
+                    start: r.start,
+                    end: r.end,
+                    home: r.start,
+                    gap: r.start,
+                    heading: false,
+                    escape: usize::MAX,
+                });
                 link_end = None;
                 closes = false;
             }
             if let Some(s) = stretches.last_mut() {
                 s.end = s.end.max(r.end);
                 s.heading |= kind == Kind::Heading;
+                if kind == Kind::Escape {
+                    s.escape = s.escape.min(r.start);
+                }
                 if close {
                     closes = true;
                     s.gap = s.gap.max(r.end);
@@ -158,7 +173,7 @@ impl Marks {
     /// ahí (se sigue escribiendo en negrita, como en un procesador de textos); fuera de la que
     /// empieza ahí, salvo al principio de la línea.
     fn home_of(text: &str, s: &Stretch, link_end: Option<usize>, closes: bool) -> usize {
-        if s.heading {
+        let home = if s.heading {
             s.end
         } else if let Some(e) = link_end {
             e
@@ -166,7 +181,8 @@ impl Marks {
             s.start
         } else {
             s.end
-        }
+        };
+        home.min(s.escape)
     }
 
     /// El tramo que toca `at` (bordes incluidos).
@@ -679,6 +695,27 @@ mod tests {
         assert_eq!(marks("**a b**").backspace("**a b**", 5), Guard::Edit("**a** ".into(), 6));
         // Con una cursiva dentro, las dos marcas saltan juntas.
         assert_eq!(marks("***a b***").delete("***a b***", 3), Guard::Edit(" ***b***".into(), 4));
+    }
+
+    /// Regresión (dueño 2026-12-11): al responder, el texto citado salía lleno de `\` (los
+    /// escapes de `<correo@…>`). La barra es una marca más: no se ve, el cursor la salta y al
+    /// borrar lo que escapa se va con él.
+    #[test]
+    fn escapes_are_hidden_marks() {
+        let t = "Juan \\<j@x.mx\\> dijo";
+        assert_eq!(visible(t), "Juan <j@x.mx> dijo");
+        let m = marks(t);
+        // Derecha desde antes de la barra: pasa el `<` de un paso.
+        assert_eq!(m.moved(t, Some(5), 6, Some(true)), 7);
+        // Un clic entre la barra y el `<`: antes de la barra.
+        assert_eq!(m.moved(t, None, 6, None), 5);
+        // Retroceso tras el `<` y Suprimir antes: se va con su barra.
+        assert_eq!(m.backspace(t, 7), Guard::Edit("Juan j@x.mx\\> dijo".into(), 5));
+        assert_eq!(m.delete(t, 5), Guard::Edit("Juan j@x.mx\\> dijo".into(), 5));
+        // Una barra que no escapa nada se ve.
+        assert_eq!(visible("C:\\carpeta y a\\b"), "C:\\carpeta y a\\b");
+        // Dentro de código no es escape.
+        assert_eq!(visible("`a\\<b`"), "a\\<b");
     }
 
     #[test]

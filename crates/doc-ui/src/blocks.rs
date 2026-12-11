@@ -264,9 +264,17 @@ impl Blocks {
             self.chunks.remove(p);
             return Some((cur.uid, 0));
         }
-        let at = prev.content.chars().count();
+        let mut at = prev.content.chars().count();
         let c = self.chunks.get_mut(p)?;
-        c.content.push_str(&cur.content);
+        // UX-37: al unirse no quedan marcas a la vista (el `## ` del de abajo, dos negritas pegadas).
+        let joined = format!("{}\n{}", prev.content, cur.content);
+        match crate::marks(&joined).delete(&joined, prev.content.len()) {
+            crate::wys::Guard::Edit(t, caret) => {
+                at = t.get(..caret).map_or(at, |h| h.chars().count());
+                c.content = t;
+            }
+            _ => c.content.push_str(&cur.content),
+        }
         c.sep = cur.sep;
         c.born = prev.born && cur.born;
         self.chunks.remove(i);
@@ -460,6 +468,17 @@ fn block_key(ui: &Ui, fid: Id, blocks: &Blocks, i: usize) -> Option<Act> {
         (r == 0, r + 1 >= g.rows.len())
     });
     let (first_row, last_row) = row.unwrap_or((true, true));
+    // UX-37: con marcas ocultas al principio o al final del bloque (`**`, `## `), el cursor junto
+    // a ellas ya está, en pantalla, en el borde. Un título se queda con su Retroceso (lo vuelve
+    // párrafo antes de unirse al de arriba).
+    let (at_start, heading_lead, at_end) = if p == 0 || p == len {
+        (p == 0, false, p == len)
+    } else {
+        let m = crate::wys_ui::marks_of(ui, fid, &c.content);
+        let pb = c.content.char_indices().nth(p).map_or(c.content.len(), |(b, _)| b);
+        let start = m.at_start(pb);
+        (start.is_some(), start == Some(true), m.at_end(&c.content, pb))
+    };
     let prev = i.checked_sub(1).and_then(|j| blocks.chunks.get(j));
     let next = blocks.chunks.get(i + 1);
     // Re Pág / Av Pág: una pantalla arriba o abajo; dentro del bloque si es largo, y si no, al
@@ -538,22 +557,22 @@ fn block_key(ui: &Ui, fid: Id, blocks: &Blocks, i: usize) -> Option<Act> {
         {
             return Some(Act::CodeExit(i, e.text));
         }
-        if p == len && edit::on_enter(&c.content, p).is_none() && closes(&c.content) && take(Key::Enter) {
+        if at_end && edit::on_enter(&c.content, len).is_none() && closes(&c.content) && take(Key::Enter) {
             return Some(Act::Break(i));
         }
-        if p == 0 && prev.is_some() && take(Key::Backspace) {
+        if at_start && !heading_lead && prev.is_some() && take(Key::Backspace) {
             return Some(Act::MergePrev(i));
         }
-        if p == len && next.is_some() && take(Key::Delete) {
+        if at_end && next.is_some() && take(Key::Delete) {
             return Some(Act::MergeNext(i));
         }
         if let Some(pr) = prev
-            && ((first_row && take(Key::ArrowUp)) || (p == 0 && take(Key::ArrowLeft)))
+            && ((first_row && take(Key::ArrowUp)) || (at_start && take(Key::ArrowLeft)))
         {
             return Some(Act::Focus((pr.uid, pr.content.chars().count())));
         }
         if let Some(nx) = next
-            && ((last_row && take(Key::ArrowDown)) || (p == len && take(Key::ArrowRight)))
+            && ((last_row && take(Key::ArrowDown)) || (at_end && take(Key::ArrowRight)))
         {
             return Some(Act::Focus((nx.uid, 0)));
         }
@@ -2499,6 +2518,22 @@ pub fn apply_external(ctx: &egui::Context, id: Id, text: &mut String, edit: Exte
         .map_or(caret, |(uid, pos)| st.blocks.offset_of(uid).saturating_add(pos))
         .min(total);
     let (lo, hi) = (caret.min(anchor), caret.max(anchor));
+    // UX-37: el enlace se pide en su emergente y el formato sin selección espera a lo que se
+    // escriba (nada de `[texto](url)` ni `****` a la vista): lo atiende el bloque del cursor.
+    let ask = match &edit {
+        ExternalEdit::Link => Some(crate::wys_ui::Request::Link),
+        ExternalEdit::Wrap(mark) if lo == hi => Some(crate::wys_ui::Request::Wrap(mark.clone())),
+        _ => None,
+    };
+    if let (Some(ask), Some((uid, pos))) = (ask, st.caret) {
+        crate::wys_ui::request(ctx, id.with(("block", uid)), ask);
+        match st.anchor.filter(|a| a.0 == uid && a.1 != pos) {
+            Some((_, from)) => st.select = Some((uid, from, pos)),
+            None => st.focus = Some((uid, pos)),
+        }
+        ctx.data_mut(|d| d.insert_temp(id, st));
+        return false;
+    }
     // Selección que dejar puesta tras la edición (caracteres del documento).
     let mut keep: Option<(usize, usize)> = None;
     let byte = |chars: usize, t: &str| t.char_indices().nth(chars).map_or(t.len(), |(b, _)| b);

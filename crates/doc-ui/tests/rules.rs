@@ -132,16 +132,149 @@ fn shortcuts_make_lists_and_headings() {
 
 #[test]
 fn backspace_right_after_a_rule_undoes_it() {
-    // Markdown en vivo: `# ` ya es título; Retroceso deja el `#` literal.
+    // Markdown en vivo: `# ` ya es título. UX-37 (dueño 2026-12-11): Retroceso al principio lo
+    // vuelve párrafo entero (antes dejaba el `#` a la vista).
     let mut h = harness("x\n", plain());
     cursor_at(&mut h, 0);
     typed(&mut h, "# ");
     assert_eq!(h.state().text, "# x\n");
     key(&mut h, Key::Backspace);
-    assert_eq!(h.state().text, "#x\n");
+    assert_eq!(h.state().text, "x\n");
     chord(&mut h, Modifiers::COMMAND, Key::Z);
-    chord(&mut h, Modifiers::COMMAND, Key::Z);
-    assert_eq!(h.state().text, "x\n", "Ctrl+Z también");
+    assert_eq!(h.state().text, "# x\n", "Ctrl+Z lo devuelve");
+}
+
+// --- UX-37: WYSIWYG puro (las marcas en línea no se ven nunca al editar) ---
+
+/// El cursor (carácter) del bloque con el foco.
+fn caret(h: &Harness<'static, State>) -> usize {
+    let ctx = h.ctx.clone();
+    let Some(id) = ctx.memory(|m| m.focused()) else { panic!("sin foco") };
+    TextEditState::load(&ctx, id).and_then(|s| s.cursor.char_range()).map_or(usize::MAX, |r| r.primary.index.0)
+}
+
+/// Regresión (dueño 2026-12-11): con las marcas ocultas, cada flecha avanza una letra visible (el
+/// cursor no se queda parado dentro de `**` ni de la dirección de un enlace).
+#[test]
+fn arrows_skip_the_hidden_marks() {
+    let mut h = harness("a**b**c [d](https://x.mx) e\n", plain());
+    cursor_at(&mut h, 0);
+    let mut seen = vec![];
+    for _ in 0..7 {
+        key(&mut h, Key::ArrowRight);
+        seen.push(caret(&h));
+    }
+    // a | b | c | espacio | d (y sale del enlace) | espacio | e
+    assert_eq!(seen, vec![1, 4, 7, 8, 25, 26, 27]);
+    let mut back = vec![];
+    for _ in 0..3 {
+        key(&mut h, Key::ArrowLeft);
+        back.push(caret(&h));
+    }
+    // Tras la «d» queda antes del enlace (8): lo que se escriba ahí no es enlace.
+    assert_eq!(back, vec![26, 25, 8], "de vuelta: una letra por flecha");
+}
+
+/// En un título el cursor nunca queda antes del `## ` (ahí lo que se escribiera lo rompería).
+#[test]
+fn home_in_a_heading_stays_after_its_mark() {
+    let mut h = harness("## Hola\n", plain());
+    cursor_at(&mut h, 5);
+    key(&mut h, Key::Home);
+    assert_eq!(caret(&h), 3);
+    typed(&mut h, "¡");
+    assert_eq!(h.state().text, "## ¡Hola\n");
+}
+
+/// Retroceso junto a una negrita borra su última letra, no un asterisco; y la última letra se
+/// lleva las marcas.
+#[test]
+fn backspace_next_to_bold_deletes_a_letter() {
+    let mut h = harness("uno **dos** tres\n", plain());
+    cursor_at(&mut h, 11);
+    key(&mut h, Key::Backspace);
+    assert_eq!(h.state().text, "uno **do** tres\n");
+    key(&mut h, Key::Backspace);
+    key(&mut h, Key::Backspace);
+    assert_eq!(h.state().text, "uno  tres\n", "sin letras, sin marcas");
+}
+
+/// Ctrl+B sin selección no mete un `****` a la vista: lo que se escribe después va en negrita,
+/// los espacios no la rompen y otro Ctrl+B sale de ella.
+#[test]
+fn ctrl_b_then_typing_writes_bold() {
+    let mut h = harness("x \n", plain());
+    cursor_at(&mut h, 2);
+    chord(&mut h, Modifiers::COMMAND, Key::B);
+    assert_eq!(h.state().text, "x \n", "nada a la vista hasta escribir");
+    for ch in ["h", "o", "l", "a", " ", "y", "a"] {
+        typed(&mut h, ch);
+    }
+    assert_eq!(h.state().text, "x **hola ya**\n");
+    chord(&mut h, Modifiers::COMMAND, Key::B);
+    for ch in [" ", "n", "o"] {
+        typed(&mut h, ch);
+    }
+    assert_eq!(h.state().text, "x **hola ya** no\n");
+}
+
+/// Un espacio al final de una negrita queda fuera de ella (dentro, `**hola **` deja de ser
+/// negrita y los asteriscos saldrían a la vista).
+#[test]
+fn a_trailing_space_stays_outside_the_bold() {
+    let mut h = harness("**hola**\n", plain());
+    cursor_at(&mut h, 6);
+    typed(&mut h, " ");
+    assert_eq!(h.state().text, "**hola** \n");
+    // Retroceso lo borra y se sigue dentro de la negrita.
+    key(&mut h, Key::Backspace);
+    typed(&mut h, "s");
+    assert_eq!(h.state().text, "**holas**\n");
+}
+
+/// Intro en medio de una negrita: las dos mitades siguen en negrita.
+#[test]
+fn enter_inside_bold_keeps_both_halves_bold() {
+    let mut h = harness("**hola mundo**\n", plain());
+    cursor_at(&mut h, 6);
+    key(&mut h, Key::Enter);
+    // El espacio que había en el corte se queda (fuera de las marcas), como en texto normal.
+    assert_eq!(h.state().text, "**hola**\n **mundo**\n");
+}
+
+/// Dos párrafos en negrita que se unen: una sola negrita (pegadas, `**a****b**` no lo es).
+#[test]
+fn joining_two_bold_paragraphs_keeps_them_bold() {
+    let mut h = harness("**uno**\n\n**dos**\n", plain());
+    cursor_at(&mut h, 5);
+    key(&mut h, Key::Delete);
+    assert_eq!(h.state().text, "**unodos**\n");
+}
+
+/// El enlace se pide en un emergente (Ctrl+Mayús+K): la dirección no se escribe en el texto.
+#[test]
+fn ctrl_shift_k_asks_for_the_address_in_a_popup() {
+    let mut h = harness("ver aquí ya\n", plain());
+    cursor_at(&mut h, 4);
+    select(&mut h, 4, 8);
+    chord(&mut h, Modifiers { shift: true, ..Modifiers::COMMAND }, Key::K);
+    assert_eq!(h.state().text, "ver aquí ya\n", "todavía nada");
+    typed(&mut h, "https://x.mx");
+    key(&mut h, Key::Enter);
+    h.run_steps(2);
+    assert_eq!(h.state().text, "ver [aquí](https://x.mx) ya\n");
+}
+
+/// Con el cursor en un enlace sale su tarjeta: la dirección a la vista y «Quitar» deja el texto.
+#[test]
+fn the_link_card_shows_the_address_and_removes_the_link() {
+    let mut h = harness("ver [aquí](https://x.mx) ya\n", plain());
+    cursor_at(&mut h, 7);
+    h.run_steps(2);
+    assert!(h.query_by_label("https://x.mx").is_some(), "la dirección, en la tarjeta");
+    h.get_by_label("Quitar").click();
+    h.run_steps(3);
+    assert_eq!(h.state().text, "ver aquí ya\n");
 }
 
 #[test]

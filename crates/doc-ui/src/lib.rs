@@ -3,8 +3,7 @@
 //! **Markdown con estilo al teclear**, como el modo en vivo de Obsidian: el texto es Markdown y se
 //! ve con su estilo mientras se escribe (títulos grandes, negrita, cursiva, código en
 //! monoespaciado, enlaces en color de acento, listas y casillas resaltadas). Las marcas (`#`,
-//! `**`, `` ` ``, `[`…`](url)`) se ven tenues: borrar una marca deshace la conversión, sin modo
-//! especial.
+//! `**`, `` ` ``, `[`…`](url)`) se escriben como siempre y, en cuanto valen, dejan de verse.
 //!
 //! Es un solo `TextEdit` de egui (selección entre bloques, IME, deshacer, copiar y pegar son los
 //! de egui) con un *layouter* que pinta el estilo a partir de `pulldown-cmark`, más las teclas del
@@ -15,9 +14,11 @@
 //! - **Ctrl+B** / **Ctrl+I** / **Ctrl+Mayús+X**: negrita, cursiva, tachado (ponen o quitan).
 //! - **Ctrl+Mayús+K**: enlace (`Ctrl+K` es la paleta de comandos de la suite).
 //!
-//! Las marcas en línea (`**`, `*`, `~~`, comillas, sintaxis de enlace, `#` de títulos) se ocultan
-//! fuera de la línea del cursor (la negrita se ve como negrita); en esa línea se ven para poder
-//! borrarlas. Viñetas, `>`, cercas y `|` de tablas siempre se ven: son estructura.
+//! **WYSIWYG puro (UX-37)**: las marcas en línea (`**`, `*`, `~~`, comillas, sintaxis de enlace,
+//! `## ` de títulos) no se ven nunca al editar, tampoco en la línea del cursor ([`wys`]): el cursor
+//! las salta, Retroceso y Suprimir borran la letra de al lado (nunca media marca) y la dirección de
+//! un enlace se ve y se cambia en su emergente. El Markdown crudo queda para el modo de código de
+//! cada app. Fórmulas, imágenes y mapas mentales se editan por su código, a la vista en su línea.
 //!
 //! Lo que viene (S1.12, siguientes entregas): diagramas y tablas dibujados en su lugar, pegar HTML
 //! como Markdown, corrector.
@@ -54,6 +55,8 @@ mod suggest;
 mod table_ui;
 mod templates;
 pub mod toolbar;
+mod wys;
+mod wys_ui;
 pub use blocks::{
     ExternalEdit, Hooks, PAGE_FULL, PAGE_MEDIUM, PAGE_WIDE, apply_external, caret_offset, focus_offset, open_find,
     select_all, selection, show as show_blocks, show_hooks as show_blocks_hooks, show_with as show_blocks_with,
@@ -120,9 +123,12 @@ struct Fmt {
     link: bool,
     /// Marca de Markdown (tenue).
     marker: bool,
-    /// Marca en línea (`**`, `*`, `~~`, comillas, sintaxis de enlace, `#` de títulos): se oculta
-    /// fuera de la línea del cursor.
+    /// Marca en línea (`**`, `*`, `~~`, comillas, sintaxis de enlace, `## ` de títulos): al editar
+    /// no se ve nunca (UX-37, WYSIWYG puro; ver [`wys`]).
     inline: bool,
+    /// Marca de algo que se edita por su código (fórmula `$…$`, imagen, mapa mental): se oculta
+    /// fuera de la línea del cursor y en ella se ve.
+    line_mark: bool,
     /// Viñeta, número o casilla (acento).
     bullet: bool,
     quote: bool,
@@ -245,8 +251,25 @@ fn inline_marker(x: &mut Fmt) {
     x.inline = true;
 }
 
+fn line_marker(x: &mut Fmt) {
+    x.marker = true;
+    x.line_mark = true;
+}
+
 /// Formatos byte a byte del texto.
 fn formats(text: &str) -> Vec<Fmt> {
+    analyze(text).0
+}
+
+/// Las marcas ocultas del texto (para el cursor y el borrado, [`wys`]).
+pub(crate) fn marks(text: &str) -> wys::Marks {
+    wys::Marks::new(text, analyze(text).1)
+}
+
+/// Formatos byte a byte del texto y los pares de marcas en línea que se ocultan.
+fn analyze(text: &str) -> (Vec<Fmt>, Vec<wys::Span>) {
+    use wys::{Kind, Span};
+    let mut spans: Vec<Span> = Vec::new();
     let mut f = vec![Fmt::default(); text.len()];
     let mut set = |r: std::ops::Range<usize>, g: &dyn Fn(&mut Fmt)| {
         for x in f.get_mut(r.start.min(text.len())..r.end.min(text.len())).into_iter().flatten() {
@@ -261,7 +284,7 @@ fn formats(text: &str) -> Vec<Fmt> {
     // Lenguaje del bloque de código en el que se está (para el resaltado de sintaxis).
     let mut code_lang: Option<String> = None;
     // Colores y resaltados abiertos: (resaltado, color, dónde empieza el texto).
-    let mut paints: Vec<(bool, u32, usize)> = Vec::new();
+    let mut paints: Vec<(bool, u32, usize, usize)> = Vec::new();
     for (ev, r) in Parser::new_ext(text, opts).into_offset_iter() {
         let slice = text.get(r.clone()).unwrap_or("");
         match ev {
@@ -285,28 +308,49 @@ fn formats(text: &str) -> Vec<Fmt> {
                 // `## ` del principio.
                 let hashes = slice.len() - slice.trim_start_matches('#').len();
                 if hashes > 0 {
-                    let sp = slice.get(hashes..).map_or(0, |s| s.len() - s.trim_start().len());
+                    let sp = slice.get(hashes..).map_or(0, |s| s.len() - s.trim_start_matches([' ', '\t']).len());
+                    // Solo `#` (aún sin espacio) se ve: se está escribiendo.
                     set(r.start..r.start + hashes + sp, &|x| {
                         x.marker = true;
-                        x.inline = true;
+                        x.inline = sp > 0;
                     });
+                    if sp > 0 {
+                        let end = r.start + slice.trim_end_matches(['\n', '\r']).len();
+                        let open = r.start..r.start + hashes + sp;
+                        spans.push(Span { close: end.max(open.end)..end.max(open.end), open, kind: Kind::Heading });
+                    }
                 }
             }
             Event::Start(Tag::Strong) => {
                 set(r.clone(), &|x| x.bold = true);
                 set(r.start..r.start + 2, &inline_marker);
                 set(r.end.saturating_sub(2)..r.end, &inline_marker);
+                spans.push(Span {
+                    open: r.start..r.start + 2,
+                    close: r.end.saturating_sub(2)..r.end,
+                    kind: Kind::Emph,
+                });
             }
             Event::Start(Tag::Emphasis) => {
                 set(r.clone(), &|x| x.italic = true);
                 set(r.start..r.start + 1, &inline_marker);
                 set(r.end.saturating_sub(1)..r.end, &inline_marker);
+                spans.push(Span {
+                    open: r.start..r.start + 1,
+                    close: r.end.saturating_sub(1)..r.end,
+                    kind: Kind::Emph,
+                });
             }
             Event::Start(Tag::Strikethrough) => {
                 set(r.clone(), &|x| x.strike = true);
                 let n = slice.len() - slice.trim_start_matches('~').len();
                 set(r.start..r.start + n, &inline_marker);
                 set(r.end.saturating_sub(n)..r.end, &inline_marker);
+                spans.push(Span {
+                    open: r.start..r.start + n,
+                    close: r.end.saturating_sub(n)..r.end,
+                    kind: Kind::Emph,
+                });
             }
             Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {
                 let inline_math = matches!(ev, Event::InlineMath(_));
@@ -315,8 +359,19 @@ fn formats(text: &str) -> Vec<Fmt> {
                     x.math = inline_math;
                 });
                 let n = slice.len() - slice.trim_start_matches(['`', '$']).len();
-                set(r.start..r.start + n, &inline_marker);
-                set(r.end.saturating_sub(n)..r.end, &inline_marker);
+                // Una fórmula se edita por su LaTeX: sus `$` se ven en la línea del cursor.
+                if matches!(ev, Event::Code(_)) {
+                    set(r.start..r.start + n, &inline_marker);
+                    set(r.end.saturating_sub(n)..r.end, &inline_marker);
+                    spans.push(Span {
+                        open: r.start..r.start + n,
+                        close: r.end.saturating_sub(n)..r.end,
+                        kind: Kind::Code,
+                    });
+                } else {
+                    set(r.start..r.start + n, &line_marker);
+                    set(r.end.saturating_sub(n)..r.end, &line_marker);
+                }
             }
             Event::Start(Tag::Image { .. }) => {
                 // `![texto](ruta)`: el texto como enlace; `![` y `](ruta)` son marcas.
@@ -324,8 +379,8 @@ fn formats(text: &str) -> Vec<Fmt> {
                 if slice.starts_with("![")
                     && let Some(close) = slice.rfind("](")
                 {
-                    set(r.start..r.start + 2, &inline_marker);
-                    set(r.start + close..r.end, &inline_marker);
+                    set(r.start..r.start + 2, &line_marker);
+                    set(r.start + close..r.end, &line_marker);
                 }
             }
             Event::Start(Tag::Link { .. }) => {
@@ -335,6 +390,7 @@ fn formats(text: &str) -> Vec<Fmt> {
                 {
                     set(r.start..r.start + 1, &inline_marker);
                     set(r.start + close..r.end, &inline_marker);
+                    spans.push(Span { open: r.start..r.start + 1, close: r.start + close..r.end, kind: Kind::Link });
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
@@ -440,7 +496,7 @@ fn formats(text: &str) -> Vec<Fmt> {
                     {
                         let end = open + close + 1;
                         let sp = slice.get(end..).map_or(0, |t| t.len() - t.trim_start_matches(' ').len());
-                        set(r.start + open..r.start + end + sp, &inline_marker);
+                        set(r.start + open..r.start + end + sp, &line_marker);
                         // El centro, en negrita.
                         let line_end = slice.find('\n').unwrap_or(slice.len());
                         set(r.start + end + sp..r.start + line_end, &|x| x.bold = true);
@@ -451,7 +507,7 @@ fn formats(text: &str) -> Vec<Fmt> {
                         let t = line.trim_start();
                         if t.starts_with('>') {
                             let n = if t.starts_with("> ") { 2 } else { 1 };
-                            set(at + lead..at + lead + n, &inline_marker);
+                            set(at + lead..at + lead + n, &line_marker);
                         }
                         at += line.len();
                     }
@@ -503,13 +559,14 @@ fn formats(text: &str) -> Vec<Fmt> {
                 if let Some((hl, c)) = paint {
                     set(r.clone(), &inline_marker);
                     if paints.len() < 64 {
-                        paints.push((hl, c, r.end));
+                        paints.push((hl, c, r.end, r.start));
                     }
                 } else if let Some(hl) = closing
                     && let Some(k) = paints.iter().rposition(|p| p.0 == hl)
                 {
                     set(r.clone(), &inline_marker);
-                    let (_, c, start) = paints.remove(k);
+                    let (_, c, start, open) = paints.remove(k);
+                    spans.push(Span { open: open..start, close: r.clone(), kind: Kind::Paint });
                     if hl {
                         set(start..r.start, &|x| x.bg = c);
                     } else {
@@ -536,8 +593,9 @@ fn formats(text: &str) -> Vec<Fmt> {
                 inline_marker(x);
             }
         }
+        spans.push(Span { open: s0..shown, close: e0.saturating_sub(2)..e0, kind: Kind::Wiki });
     }
-    f
+    (f, spans)
 }
 
 /// Enlaces `[[…]]` de una línea: (inicio, fin, dónde empieza lo que se ve), en bytes. Con `![[`, el
@@ -730,6 +788,18 @@ pub fn layout_job(text: &str, s: &EditorStyle, wrap_width: f32, reveal: Option<s
     layout_job_spell(text, s, wrap_width, reveal, None, None).0
 }
 
+/// Como [`layout_job`], en WYSIWYG puro (UX-37): las marcas en línea no se ven tampoco en la línea
+/// del cursor. Es lo que usa el editor; quien lo use debe cuidar el cursor con [`wys`].
+#[cfg(test)]
+pub(crate) fn layout_job_pure(
+    text: &str,
+    s: &EditorStyle,
+    wrap_width: f32,
+    reveal: Option<std::ops::Range<usize>>,
+) -> LayoutJob {
+    layout_job_full(text, s, wrap_width, reveal, None, None, &[], true).0
+}
+
 /// Bytes que el corrector no revisa: código y marcas de Markdown.
 fn spell_skip(f: &[Fmt], i: usize) -> bool {
     f.get(i).is_some_and(|x| x.code || x.marker)
@@ -745,7 +815,7 @@ pub(crate) fn layout_job_spell(
     spell: Option<&Speller>,
     typing: Option<usize>,
 ) -> (LayoutJob, Vec<Deco>) {
-    layout_job_full(text, s, wrap_width, reveal, spell, typing, &[])
+    layout_job_full(text, s, wrap_width, reveal, spell, typing, &[], false)
 }
 
 /// Como [`layout_job_spell`], con las fórmulas en línea ya dibujadas (`math`): fuera de la línea
@@ -758,6 +828,7 @@ pub(crate) fn layout_job_full(
     spell: Option<&Speller>,
     typing: Option<usize>,
     math: &[MathImg],
+    pure: bool,
 ) -> (LayoutJob, Vec<Deco>) {
     let mut f = formats(text);
     if let Some(sp) = spell {
@@ -775,7 +846,7 @@ pub(crate) fn layout_job_full(
     let focused = reveal.is_some();
     for (i, x) in f.iter_mut().enumerate() {
         let on_line = reveal.as_ref().is_some_and(|r| r.contains(&i) || r.end == i);
-        x.hidden = (x.inline && !on_line) || (x.deco == DECO_FENCE && !focused);
+        x.hidden = (x.inline && (pure || !on_line)) || (x.line_mark && !on_line) || (x.deco == DECO_FENCE && !focused);
         x.concealed = !x.hidden
             && (matches!(x.deco, DECO_BULLET | DECO_TASK | DECO_TASK_DONE | DECO_QUOTE | DECO_TASK_DASH)
                 || ((x.deco == DECO_RULE || x.deco >= DECO_CALLOUT) && !on_line));
@@ -990,19 +1061,7 @@ fn editor_key(ui: &Ui, text: &str, sel: (usize, usize)) -> Option<Edit> {
         {
             return Some(e);
         }
-        let shift_cmd = Modifiers { shift: true, ..Modifiers::COMMAND };
-        if i.consume_key(Modifiers::COMMAND, Key::B) {
-            return Some(edit::toggle_wrap(text, a, b, "**"));
-        }
-        if i.consume_key(Modifiers::COMMAND, Key::I) {
-            return Some(edit::toggle_wrap(text, a, b, "*"));
-        }
-        if i.consume_key(shift_cmd, Key::X) {
-            return Some(edit::toggle_wrap(text, a, b, "~~"));
-        }
-        if i.consume_key(shift_cmd, Key::K) {
-            return Some(edit::link(text, a, b));
-        }
+        // Negrita, cursiva, tachado y enlace: en [`wys_ui::pre_keys`] (no dejan marcas a la vista).
         None
     })
 }
@@ -1083,6 +1142,9 @@ pub(crate) fn field(
         }
         changed = true;
     }
+    // UX-37: las teclas que tocarían una marca oculta, antes que las demás.
+    let (wys_changed, want_link) = wys_ui::pre_keys(ui, id, text, menus && suggest::is_open(ui, id));
+    changed |= wys_changed;
     if ui.memory(|m| m.has_focus(id))
         && let Some(mut state) = TextEditState::load(ui.ctx(), id)
         && let Some(range) = state.cursor.char_range()
@@ -1146,7 +1208,7 @@ pub(crate) fn field(
         {
             return g;
         }
-        let (job, decos) = layout_job_full(buf.as_str(), style, wrap, reveal.clone(), spell, typing, math);
+        let (job, decos) = layout_job_full(buf.as_str(), style, wrap, reveal.clone(), spell, typing, math, true);
         let g = ui.fonts_mut(|f| f.layout_job(job));
         ui.data_mut(|d| {
             d.insert_temp(cache_id, (key, Arc::clone(&g)));
@@ -1163,6 +1225,9 @@ pub(crate) fn field(
     } else {
         egui::Margin::ZERO
     };
+    let prev_cursor =
+        TextEditState::load(ui.ctx(), id).and_then(|st| st.cursor.char_range()).map(|r| r.primary.index.0);
+    let arrow = wys_ui::arrow(ui);
     let out = egui::TextEdit::multiline(text)
         .id(id)
         .margin(margin)
@@ -1173,6 +1238,10 @@ pub(crate) fn field(
         .lock_focus(true)
         .layouter(&mut layouter)
         .show(ui);
+    // UX-37: el cursor no descansa dentro de unas marcas ocultas.
+    if !out.response.changed() {
+        wys_ui::settle(ui, id, text, &out, prev_cursor, arrow);
+    }
     changed |= out.response.changed();
     let decos = ui.data(|d| d.get_temp::<Arc<Vec<Deco>>>(deco_id)).unwrap_or_default();
     let focused_now = ui.memory(|m| m.has_focus(id));
@@ -1233,6 +1302,7 @@ pub(crate) fn field(
             ui.data_mut(|d| d.insert_temp(link_slot(), l));
         }
     }
+    changed |= wys_ui::link_ui(ui, id, text, &out, want_link, reading);
     if menus && let Some((t, c)) = suggest::popup(ui, id, &out, text, notes) {
         *text = t;
         if let Some(mut state) = TextEditState::load(ui.ctx(), id) {
@@ -1564,6 +1634,19 @@ mod tests {
         // Sin cursor: todas ocultas.
         let job = layout_job(t, &s, 300.0, None);
         assert!(hidden(&job, "**dos") && hidden(&job, "**cuatro"));
+        // UX-37 (dueño 2026-12-11): en el editor no se ven nunca, tampoco en la línea del cursor.
+        let job = layout_job_pure(t, &s, 300.0, Some(0..11));
+        assert!(hidden(&job, "**dos") && hidden(&job, "**cuatro"));
+        let h = "## Título con [enlace](https://x.mx)";
+        let job = layout_job_pure(h, &s, 300.0, Some(0..h.len()));
+        let gone = |needle: &str| {
+            let at = h.find(needle).unwrap_or(0);
+            job.sections.iter().any(|x| {
+                x.byte_range.start.0 <= at && at < x.byte_range.end.0 && x.format.color == Color32::TRANSPARENT
+            })
+        };
+        assert!(gone("## ") && gone("[enlace") && gone("](https"), "ni el ## ni la dirección del enlace");
+        assert!(!gone("Título") && !gone("enlace]"));
     }
 
     /// Las líneas vacías con espacios de una lista «suelta» (como las deja Pandoc) se ven tan bajas
@@ -1605,12 +1688,12 @@ mod tests {
         let t = "Área $x^2$ total";
         assert_eq!(inline_maths(t), ["x^2"]);
         let m = [MathImg { latex: "x^2".into(), tex: egui::TextureId::Managed(0), size: egui::vec2(30.0, 18.0) }];
-        let (job, decos) = layout_job_full(t, &s, 400.0, None, None, None, &m);
+        let (job, decos) = layout_job_full(t, &s, 400.0, None, None, None, &m, true);
         assert_eq!(decos.iter().filter(|d| d.kind == DECO_MATH).count(), 1);
         let hole = job.sections.iter().find(|x| x.format.extra_letter_spacing > 1.0).map(|x| x.byte_range.clone());
         assert_eq!(hole.map(|r| (r.start.0, r.end.0)), Some((t.find('$').unwrap(), t.find('$').unwrap() + 1)));
         // En la línea del cursor se ve el LaTeX.
-        let (job, decos) = layout_job_full(t, &s, 400.0, Some(0..t.len()), None, None, &m);
+        let (job, decos) = layout_job_full(t, &s, 400.0, Some(0..t.len()), None, None, &m, true);
         assert!(decos.iter().all(|d| d.kind != DECO_MATH));
         assert!(job.sections.iter().all(|x| x.format.extra_letter_spacing < 1.0));
     }

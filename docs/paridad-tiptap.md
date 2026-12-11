@@ -11,7 +11,7 @@ Estado al 2026-11-18 (`iure-doc` v0.11.0). ✅ hecho · ◐ parcial · ❌ falta
 | Función | Estado | Notas |
 |---|---|---|
 | Títulos, listas (anidadas, numeradas, tareas), citas, separador | ✅ | Markdown en vivo: `# `, `- `, `1. `, `[ ] `, `> `, `---` ya son el formato; borrar la marca lo deshace |
-| Negrita, cursiva, tachado, código en línea, enlaces | ✅ | Las marcas se ocultan fuera de la línea del cursor. `2*3*4` es cursiva (así lo lee CommonMark y todo visor); para multiplicar: `2 * 3 * 4`, `2\*3\*4` o `×` |
+| Negrita, cursiva, tachado, código en línea, enlaces | ✅ | Las marcas no se ven nunca al editar (WYSIWYG puro, UX-37; el cursor las salta y la dirección de un enlace va en su emergente). `2*3*4` es cursiva (así lo lee CommonMark y todo visor); para multiplicar: `2 * 3 * 4`, `2\*3\*4` o `×` |
 | Bloques de código con lenguaje | ✅ | Resaltado de sintaxis (`syntect`, ~40 lenguajes, Rust puro con `fancy-regex`) con los colores del tema; abreviaturas `ts`, `sh`, `yml`, `py`… |
 | Tablas | ✅ | Cuadrícula en su lugar: Tab/Mayús+Tab, Intro, filas/columnas, alineación, «Markdown» |
 | Imágenes | ✅ | Locales de la carpeta del documento en su lugar; pegar (Ctrl+V con una imagen) o soltar archivos de imagen las guarda junto al documento (`assets/` en IureEditor, como TipTap; `img/` en IureDesk). SVG e imágenes dentro de un párrafo se ven como Markdown |

@@ -11,7 +11,15 @@ El documento de la suite Iurefficient, **100 % en Rust**:
   tecla con 100 páginas), con deshacer de todo el documento, selección que cruza bloques tablas editables en su lugar (`table`: cuadrícula sin pérdidas para lo que no se toca) y diagramas dibujados en su lugar (`show_blocks_with` con un `DiagramRenderer` de la app: el editor no dibuja, la app sí) e imágenes locales en su lugar (`LocalImages`, solo dentro de la carpeta del documento; `Renderers` junta dibujantes); pegar HTML como Markdown (`iure_doc::html`, y en el editor con `Hooks { paste: Some(SystemClipboard) }`) y corrector ortográfico (`Speller`, diccionarios Hunspell del sistema con `spellbook`; `Hooks { spell }`). `apply_external` escribe o borra en el cursor desde fuera (dictado con IureVoz), con deshacer. **WYSIWYG** (v0.15.0): las marcas de bloque se dibujan en vez de verse (viñetas por nivel,
   casillas que se marcan con un clic, barra de las citas, regla, código en una caja con su lenguaje
   y las cercas plegadas fuera del bloque) y el texto va en una columna de documento centrada; el
-  Markdown no cambia.
+  Markdown no cambia. **WYSIWYG puro** (v0.36.0, UX-37): las marcas en línea (`**`, `*`, `~~`, comillas,
+  `[texto](dirección)`, el `## ` de un título) no se ven nunca al editar, tampoco en la línea del
+  cursor: el cursor las salta (una letra visible por flecha), Retroceso y Suprimir borran la letra
+  de al lado y nunca media marca (lo que se queda sin texto pierde las suyas; al principio de un
+  título, lo vuelve párrafo), Intro dentro de una negrita la cierra y la reabre, Ctrl+B sin
+  selección espera a lo que se escriba y la dirección de un enlace se ve y se cambia en su
+  emergente (tarjeta con Abrir, Editar y Quitar; Ctrl+Mayús+K). Fórmulas, imágenes y mapas
+  mentales se siguen editando por su código, a la vista en su línea; las celdas de una tabla
+  todavía muestran sus marcas al editarlas.
 
 - **`iure-doc-export`** (sin egui): exportar a **HTML autocontenido** (`html::html`: estilos dentro,
   imágenes en `data:`, diagramas en SVG; el HTML del documento se exporta como texto) y a **DOCX**

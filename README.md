@@ -74,3 +74,7 @@ reciente y quita la compilación incremental sin usar en una semana, sin tener q
 Historia anterior: `crates/doc` y `crates/doc-ui` de IureDesk (b22e5d0 … 893c833).
 
 Licencia Apache-2.0, titular Eduardo Llaguno Velasco.
+
+## Apoya este proyecto
+
+☕ Si este proyecto te sirve, puedes apoyarlo: [cómprame un café](https://buymeacoffee.com/ellaguno).

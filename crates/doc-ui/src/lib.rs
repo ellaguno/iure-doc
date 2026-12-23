@@ -1208,7 +1208,10 @@ pub(crate) fn field(
     }
     // Caché del dibujo: si no cambian el texto, la línea del cursor, el ancho ni el estilo (lo
     // normal mientras el cursor parpadea o se desplaza la vista), no se vuelve a calcular.
-    let cache_id = id.with("galley");
+    // Se guarda el `LayoutJob`, nunca el `Galley`: sus coordenadas de textura solo valen para el
+    // atlas de glifos con que se hizo, y egui lo rehace al llenarse o al cambiar la escala (salían
+    // letras revueltas). La caché de galleys es la de egui, que sí se limpia con el atlas.
+    let cache_id = id.with(JOB_CACHE);
     let deco_id = id.with("decos");
     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| -> Arc<egui::Galley> {
         use std::hash::{Hash, Hasher};
@@ -1226,18 +1229,18 @@ pub(crate) fn field(
             m.size.y.to_bits().hash(&mut h);
         }
         let key = h.finish();
-        if let Some((k, g)) = ui.data(|d| d.get_temp::<(u64, Arc<egui::Galley>)>(cache_id))
+        if let Some((k, job)) = ui.data(|d| d.get_temp::<CachedJob>(cache_id))
             && k == key
         {
-            return g;
+            return ui.fonts_mut(|f| f.layout_job(LayoutJob::clone(&job)));
         }
         let (job, decos) = layout_job_full(buf.as_str(), style, wrap, reveal.clone(), spell, typing, math, true);
-        let g = ui.fonts_mut(|f| f.layout_job(job));
+        let job = Arc::new(job);
         ui.data_mut(|d| {
-            d.insert_temp(cache_id, (key, Arc::clone(&g)));
+            d.insert_temp::<CachedJob>(cache_id, (key, Arc::clone(&job)));
             d.insert_temp(deco_id, Arc::new(decos));
         });
-        g
+        ui.fonts_mut(|f| f.layout_job(LayoutJob::clone(&job)))
     };
     // La caja del código va detrás del texto: se reserva su lugar antes de dibujarlo.
     let code_bg = ui.painter().add(egui::Shape::Noop);
@@ -1526,9 +1529,16 @@ fn spell_menu(ui: &Ui, id: Id, text: &mut String, sp: &Speller, out: &egui::text
     changed
 }
 
-/// El último dibujo de un campo (para saber en qué fila está el cursor).
+/// Sufijo del id donde cada campo guarda su [`CachedJob`].
+const JOB_CACHE: &str = "layout_job";
+
+/// Lo último que se compuso en un campo, con la clave de lo que lo determina.
+type CachedJob = (u64, Arc<LayoutJob>);
+
+/// El último dibujo de un campo (para saber en qué fila está el cursor), con el atlas de ahora.
 pub(crate) fn cached_galley(ui: &Ui, id: Id) -> Option<Arc<egui::Galley>> {
-    ui.data(|d| d.get_temp::<(u64, Arc<egui::Galley>)>(id.with("galley"))).map(|(_, g)| g)
+    let (_, job) = ui.data(|d| d.get_temp::<CachedJob>(id.with(JOB_CACHE)))?;
+    Some(ui.fonts_mut(|f| f.layout_job(LayoutJob::clone(&job))))
 }
 
 #[cfg(test)]

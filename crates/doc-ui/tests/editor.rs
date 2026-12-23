@@ -1440,3 +1440,61 @@ fn read_only_click_follows_links() {
         assert_eq!(h.state().link.as_deref(), want, "solo lectura: {read_only}");
     }
 }
+
+/// P.13 de IureDesk («letras revueltas»): cuando egui rehace el atlas de glifos (se llenó), el
+/// editor no puede seguir pintando con las coordenadas de textura del atlas anterior.
+#[test]
+fn text_survives_a_glyph_atlas_rebuild() {
+    /// Letras a tamaños seguidos hasta llenar el atlas, desde el tamaño dado.
+    fn fill(ui: &egui::Ui, mut size: f32) {
+        while ui.ctx().fonts(|f| f.font_atlas_fill_ratio()) < 0.85 && size < 2000.0 {
+            let _ = ui.painter().layout_no_wrap(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".into(),
+                egui::FontId::proportional(size),
+                egui::Color32::WHITE,
+            );
+            size += 1.0;
+        }
+    }
+    let uvs = |g: &egui::Galley| -> Vec<_> {
+        g.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| (g.uv_rect.min, g.uv_rect.max))).collect()
+    };
+    let mut h = Harness::builder().with_size(egui::vec2(600.0, 400.0)).build_ui_state(
+        |ui, st: &mut (String, u8)| {
+            match st.1 {
+                1 => fill(ui, 30.0),
+                // Otros glifos antes que los del editor: en el atlas nuevo caen en otro sitio.
+                2 => {
+                    let font = egui::FontId::proportional(41.0);
+                    let _ = ui.painter().layout_no_wrap("ZYXWVUTSRQ 9876543210".into(), font, egui::Color32::WHITE);
+                }
+                _ => {}
+            }
+            iure_doc_ui::show_blocks(ui, Id::unique("atlas"), &mut st.0, "");
+        },
+        ("# Ideas\n\nFirma electrónica con **negrita**\n\n- uno\n- dos\n".to_string(), 0),
+    );
+    h.run_steps(3);
+    h.state_mut().1 = 1;
+    h.run_steps(1);
+    let full = h.ctx.fonts(|f| f.font_atlas_fill_ratio());
+    assert!(full > 0.8, "el atlas se llenó: {full}");
+    h.state_mut().1 = 2;
+    h.run_steps(1);
+    let now = h.ctx.fonts(|f| f.font_atlas_fill_ratio());
+    assert!(now < 0.8, "egui rehízo el atlas: {now}");
+    let painted: Vec<_> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::epaint::Shape::Text(t) => Some(std::sync::Arc::clone(&t.galley)),
+            _ => None,
+        })
+        .collect();
+    assert!(painted.iter().any(|g| g.text().contains("Firma")), "se pintó el editor");
+    for g in painted {
+        let fresh = h.ctx.fonts_mut(|f| f.layout_job(egui::text::LayoutJob::clone(&g.job)));
+        assert_eq!(uvs(&g), uvs(&fresh), "glifos del atlas viejo en «{}»", g.text());
+    }
+}

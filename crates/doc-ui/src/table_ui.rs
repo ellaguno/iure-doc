@@ -36,10 +36,102 @@ pub(crate) fn cell_id(base: Id, r: usize, c: usize) -> Id {
     base.with(("cell", r, c))
 }
 
-/// Ancho de una columna según su texto más largo.
-fn col_width(grid: &Grid, c: usize, size: f32) -> f32 {
-    let chars = grid.rows.iter().map(|r| r.get(c).map_or(0, |x| x.chars().count())).max().unwrap_or(0).min(40);
-    (chars as f32 * size * 0.56 + 14.0).clamp(56.0, 360.0)
+/// Margen de cada celda (a los lados, arriba y abajo).
+const PAD: egui::Vec2 = egui::vec2(6.0, 3.0);
+
+/// Anchos de columna y altos de fila (sin márgenes).
+#[derive(Clone, Default)]
+struct Sizes {
+    widths: Vec<f32>,
+    heights: Vec<f32>,
+}
+
+/// Reparte `avail` entre las columnas. `natural`: ancho sin partir renglones; `min`: el de la
+/// palabra más larga. Si no caben, se estrechan las más anchas y las cortas quedan como están; si ni
+/// así caben, anchos legibles (la tabla se desplaza a los lados).
+fn fit_widths(natural: &[f32], min: &[f32], avail: f32, readable: f32) -> Vec<f32> {
+    let with_cap = |cap: f32| -> Vec<f32> { natural.iter().zip(min).map(|(n, m)| n.min(cap).max(m.min(*n))).collect() };
+    let total = |v: &[f32]| v.iter().sum::<f32>();
+    if total(natural) <= avail {
+        return natural.to_vec();
+    }
+    if total(&with_cap(0.0)) > avail {
+        return with_cap(readable);
+    }
+    let (mut lo, mut hi) = (0.0f32, natural.iter().copied().fold(0.0, f32::max));
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if total(&with_cap(mid)) <= avail {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    with_cap(lo)
+}
+
+/// Estilo del texto de una celda: el encabezado, en negrita.
+fn cell_style(style: &EditorStyle, r: usize) -> EditorStyle {
+    let mut s = style.clone();
+    if r == 0 {
+        s.body_family = style.bold_family.clone();
+    }
+    s
+}
+
+/// Mide la tabla para `avail` puntos de ancho. Se recuerda mientras no cambien el texto, la letra,
+/// el ancho ni la celda con el foco (`focused`, la que muestra sus marcas).
+fn measure(ui: &Ui, base: Id, grid: &Grid, style: &EditorStyle, avail: f32, focused: Option<(usize, usize)>) -> Sizes {
+    // La letra puede cambiar sin cambiar de nombre: una muestra dice si es la misma.
+    let sample = [&style.body_family, &style.bold_family].map(|f| {
+        let font = FontId::new(style.size, f.clone());
+        let g = ui.fonts_mut(|x| x.layout_no_wrap("Mañana gQ 0".into(), font, egui::Color32::BLACK));
+        (g.size().x.to_bits(), g.size().y.to_bits())
+    });
+    let key = egui::util::hash((&grid.rows, sample, style.size.to_bits(), avail.to_bits(), focused));
+    let id = base.with("sizes");
+    if let Some((k, s)) = ui.data(|d| d.get_temp::<(u64, Sizes)>(id))
+        && k == key
+    {
+        return s;
+    }
+    let cols = grid.cols();
+    let mut natural = vec![style.size * 2.0; cols];
+    let mut min = natural.clone();
+    for (r, row) in grid.rows.iter().enumerate() {
+        let st = cell_style(style, r);
+        for ((text, n), m) in row.iter().zip(&mut natural).zip(&mut min) {
+            let g = ui.fonts_mut(|f| f.layout_job(crate::layout_job(text, &st, f32::INFINITY, None)));
+            // Un punto de más: que el redondeo no parta el renglón.
+            *n = n.max(g.size().x.ceil() + 1.0);
+            for line in &g.rows {
+                let mut word = 0.0f32;
+                for gl in &line.glyphs {
+                    word = if gl.chr.is_whitespace() { 0.0 } else { word + gl.advance_width };
+                    *m = m.max(word.ceil() + 1.0);
+                }
+            }
+        }
+    }
+    // Una dirección larga sí se parte: no ensancha la columna sin límite.
+    for m in &mut min {
+        *m = m.min(style.size * 14.0);
+    }
+    let widths = fit_widths(&natural, &min, avail - cols as f32 * PAD.x * 2.0, style.size * 14.0);
+    let mut heights = Vec::with_capacity(grid.rows.len());
+    for (r, row) in grid.rows.iter().enumerate() {
+        let st = cell_style(style, r);
+        let mut h = style.size * crate::LINE_SPACING;
+        for (c, (text, w)) in row.iter().zip(&widths).enumerate() {
+            let reveal = (focused == Some((r, c))).then_some(0..text.len());
+            let g = ui.fonts_mut(|f| f.layout_job(crate::layout_job(text, &st, *w, reveal)));
+            h = h.max(g.size().y);
+        }
+        heights.push(h.ceil());
+    }
+    let s = Sizes { widths, heights };
+    ui.data_mut(|d| d.insert_temp(id, (key, s.clone())));
+    s
 }
 
 /// Teclas de la celda con el foco (antes de que las vea su campo).
@@ -195,70 +287,71 @@ pub(crate) fn show(
     {
         focus_next = Some(n);
     }
-    let widths: Vec<f32> = (0..cols).map(|c| col_width(&g, c, style.size)).collect();
     let border = ui.visuals().widgets.noninteractive.bg_stroke;
     let body = FontId::new(style.size, style.body_family.clone());
     let head = FontId::new(style.size, style.bold_family.clone());
     egui::ScrollArea::horizontal().id_salt(base.with("hscroll")).auto_shrink([false, true]).show(ui, |ui| {
-        // Los bordes de celdas vecinas se enciman (una línea, no dos).
-        ui.spacing_mut().item_spacing = egui::vec2(-border.width, -border.width);
-        for r in 0..rows {
-            ui.horizontal(|ui| {
-                for (c, w) in widths.iter().enumerate() {
-                    let id = cell_id(base, r, c);
-                    let align = match g.align.get(c).copied().unwrap_or_default() {
-                        Align::Center => egui::Align2::CENTER_CENTER,
-                        Align::Right => egui::Align2::RIGHT_CENTER,
-                        _ => egui::Align2::LEFT_CENTER,
+        let sizes = measure(ui, base, &g, style, (ui.available_width() - border.width).floor(), focused);
+        let outer = egui::vec2(
+            sizes.widths.iter().map(|w| w + 2.0 * PAD.x).sum::<f32>(),
+            sizes.heights.iter().map(|h| h + 2.0 * PAD.y).sum::<f32>(),
+        );
+        let (_, area) = ui.allocate_space(outer + egui::Vec2::splat(border.width));
+        let mut y = area.top() + border.width / 2.0;
+        for (r, h) in sizes.heights.iter().enumerate() {
+            let mut x = area.left() + border.width / 2.0;
+            let style = cell_style(style, r);
+            for (c, w) in sizes.widths.iter().enumerate() {
+                let id = cell_id(base, r, c);
+                let align = match g.align.get(c).copied().unwrap_or_default() {
+                    Align::Center => egui::Align2::CENTER_TOP,
+                    Align::Right => egui::Align2::RIGHT_TOP,
+                    _ => egui::Align2::LEFT_TOP,
+                };
+                // El sitio de cada celda está fijado de antemano: ninguna depende de lo que dejó la
+                // anterior (una que se salía de la vista quedaba sin ancho y se partía letra por letra).
+                let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(*w, *h) + 2.0 * PAD);
+                x = rect.right();
+                let fill = if r == 0 { style.code_bg } else { egui::Color32::TRANSPARENT };
+                ui.painter().rect(rect, 0.0, fill, border, egui::StrokeKind::Middle);
+                let Some(text) = g.rows.get_mut(r).and_then(|row| row.get_mut(c)) else { continue };
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(PAD)), |ui| {
+                    // El Markdown de la celda con estilo (las marcas se ocultan fuera de la celda
+                    // activa).
+                    let reveal = ui.memory(|m| m.has_focus(id)).then_some(0..text.len());
+                    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+                        ui.fonts_mut(|f| f.layout_job(crate::layout_job(buf.as_str(), &style, wrap, reveal.clone())))
                     };
-                    let Some(text) = g.rows.get_mut(r).and_then(|row| row.get_mut(c)) else { continue };
-                    let frame = egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(6, 3))
-                        .fill(if r == 0 { style.code_bg } else { egui::Color32::TRANSPARENT })
-                        .stroke(border);
-                    frame.show(ui, |ui| {
-                        // El Markdown de la celda con estilo (las marcas se ocultan fuera de la
-                        // celda activa); el encabezado, en negrita.
-                        let mut cell_style = style.clone();
-                        if r == 0 {
-                            cell_style.body_family = style.bold_family.clone();
-                        }
-                        let reveal = ui.memory(|m| m.has_focus(id)).then_some(0..text.len());
-                        let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-                            ui.fonts_mut(|f| {
-                                f.layout_job(crate::layout_job(buf.as_str(), &cell_style, wrap, reveal.clone()))
-                            })
-                        };
-                        let out = egui::TextEdit::singleline(text)
-                            .id(id)
-                            .frame(egui::Frame::NONE)
-                            .font(if r == 0 { head.clone() } else { body.clone() })
-                            .align(align)
-                            .desired_width(*w)
-                            .layouter(&mut layouter)
-                            .show(ui);
-                        let name =
-                            format!("{} {}, {} {}", pick("Row", "Fila"), r + 1, pick("column", "columna"), c + 1);
-                        out.response
-                            .response
-                            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name.clone()));
-                        if out.response.response.changed() {
-                            changed = true;
-                        }
-                        if focus_to == Some((r, c)) {
-                            ui.memory_mut(|m| m.request_focus(id));
-                            let mut st = out.state;
-                            let end = text.chars().count();
-                            let (a, b) = select.unwrap_or((end, end));
-                            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                                egui::text::CCursor::new(a.min(end)),
-                                egui::text::CCursor::new(b.min(end)),
-                            )));
-                            st.store(ui.ctx(), id);
-                        }
-                    });
-                }
-            });
+                    let out = egui::TextEdit::singleline(text)
+                        .id(id)
+                        .frame(egui::Frame::NONE)
+                        .font(if r == 0 { head.clone() } else { body.clone() })
+                        .align(align)
+                        .desired_width(*w)
+                        .min_size(egui::vec2(*w, *h))
+                        .layouter(&mut layouter)
+                        .show(ui);
+                    let name = format!("{} {}, {} {}", pick("Row", "Fila"), r + 1, pick("column", "columna"), c + 1);
+                    out.response
+                        .response
+                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name.clone()));
+                    if out.response.response.changed() {
+                        changed = true;
+                    }
+                    if focus_to == Some((r, c)) {
+                        ui.memory_mut(|m| m.request_focus(id));
+                        let mut st = out.state;
+                        let end = text.chars().count();
+                        let (a, b) = select.unwrap_or((end, end));
+                        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(a.min(end)),
+                            egui::text::CCursor::new(b.min(end)),
+                        )));
+                        st.store(ui.ctx(), id);
+                    }
+                });
+            }
+            y += h + 2.0 * PAD.y;
         }
     });
     let rect = egui::Rect::from_min_max(top, egui::pos2(ui.max_rect().right(), ui.cursor().min.y));
@@ -270,4 +363,21 @@ pub(crate) fn show(
     // Una celda que ya no existe (se quitó su fila o columna) no se enfoca.
     let focus_next = focus_next.filter(|&(r, c)| r < g.rows.len() && c < g.cols());
     TableOut { act, focused, focus_next, rect }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_widths;
+
+    #[test]
+    fn widths_shrink_only_the_wide_columns() {
+        let min = [40.0, 50.0, 60.0];
+        assert_eq!(fit_widths(&[50.0, 80.0, 90.0], &min, 300.0, 200.0), [50.0, 80.0, 90.0], "cabe: sin tocar");
+        let w = fit_widths(&[50.0, 400.0, 300.0], &min, 300.0, 200.0);
+        assert_eq!(w.first(), Some(&50.0), "la corta no se estrecha");
+        let total: f32 = w.iter().sum();
+        assert!((299.0..=300.0).contains(&total), "llena el ancho: {w:?}");
+        let w = fit_widths(&[50.0, 400.0, 300.0], &min, 100.0, 200.0);
+        assert_eq!(w, [50.0, 200.0, 200.0], "ni con el mínimo cabe: se desplaza");
+    }
 }

@@ -293,6 +293,28 @@ fn the_toolbar_adds_columns_and_shows_the_markdown() {
     assert!(h.query_by_label("Fila 1, columna 1").is_none(), "se edita como texto");
 }
 
+/// Una tabla más ancha que la página: las celdas de la derecha se quedaban sin ancho, su texto se
+/// partía letra por letra y la fila medía cientos de puntos.
+#[test]
+fn a_wide_table_fits_the_page_without_tall_rows() {
+    let t = "| | Moodle | Cornerstone | Aula de cms | Archivos web |\n|---|---|---|---|---|\n| Alumnos | Sí | Sí | Sí | No |\n| H5P | Nativo desde la versión 3.9 | No encontré soporte directo; tendría que ir dentro de SCORM | Sí, desde 1.62 | Con reproductor, sin registro |\n";
+    let mut h = blocks_harness(t);
+    h.run_steps(3);
+    let cell = |r: usize, c: usize| h.get_by_label(&format!("Fila {r}, columna {c}")).rect();
+    assert!(cell(1, 5).right() <= 600.0, "la última columna se ve: {:?}", cell(1, 5));
+    assert!(cell(2, 1).top() - cell(1, 1).top() < 70.0, "el encabezado no deja un hueco");
+    assert!(cell(3, 1).top() - cell(2, 1).top() < 40.0, "una fila corta mide un renglón");
+    for c in 2..=5 {
+        assert_eq!(cell(3, c).height(), cell(3, 1).height(), "toda la fila mide lo mismo");
+    }
+    // Muchas columnas: se desplaza, sin filas altas.
+    let row = |x: &str| format!("|{}\n", format!(" {x} |").repeat(20));
+    let mut h = blocks_harness(&format!("{}{}{}", row("Encabezado"), row("---"), row("valor")));
+    h.run_steps(3);
+    let cell = |r: usize, c: usize| h.get_by_label(&format!("Fila {r}, columna {c}")).rect();
+    assert!(cell(2, 1).top() - cell(1, 1).top() < 40.0, "{:?} {:?}", cell(1, 1), cell(2, 1));
+}
+
 // --- Diagramas en su lugar ---
 
 struct FakeDiagrams;

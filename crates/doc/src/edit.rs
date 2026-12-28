@@ -110,6 +110,17 @@ pub fn on_enter(text: &str, cursor: usize) -> Option<Edit> {
     if in_fence(text, at) {
         return None;
     }
+    // Un subelemento vacío sube un nivel (y ya en el primero, sale de la lista).
+    let (ls, le) = line_at(text, at);
+    let line = text.get(ls..le)?;
+    if let Some(p) = prefix(line.get(quote_lead(line)..)?)
+        && !p.indent.is_empty()
+        && at >= ls + quote_lead(line) + p.len
+        && line.get(quote_lead(line) + p.len..).unwrap_or("").trim().is_empty()
+        && let Some(e) = indent(text, cursor, true)
+    {
+        return Some(e);
+    }
     // Una lista dentro de una cita (`> - …`, como la de un mapa mental): la regla de la lista,
     // conservando las marcas de cita.
     if let Some(e) = in_quote(text, cursor, on_enter) {
@@ -149,7 +160,7 @@ pub fn on_enter(text: &str, cursor: usize) -> Option<Edit> {
 }
 
 /// Bytes de las marcas de cita al principio de una línea (`> `, `> > `…; 0 si no es cita).
-fn quote_lead(line: &str) -> usize {
+pub fn quote_lead(line: &str) -> usize {
     let mut at = 0usize;
     loop {
         let rest = line.get(at..).unwrap_or("");
@@ -285,43 +296,53 @@ fn strip_kind(line: &str) -> (String, &str, Option<LineKind>) {
     }
 }
 
-/// Pone (o quita, si todas ya lo son) el tipo de línea en las líneas de la selección.
-pub fn set_line_kind(text: &str, sel_start: usize, sel_end: usize, kind: LineKind) -> Option<Edit> {
+/// Dónde empieza el texto de una línea: tras su cita, su sangría y su marca de título o de lista.
+pub fn body_start(line: &str) -> usize {
+    line.len() - strip_kind(line.get(quote_lead(line)..).unwrap_or("")).1.len()
+}
+
+/// Bytes de las líneas completas que toca la selección. Una selección que acaba justo al principio
+/// de una línea no la incluye.
+fn line_range(text: &str, sel_start: usize, sel_end: usize) -> (usize, usize) {
     let (a, b) = (byte_of(text, sel_start.min(sel_end)), byte_of(text, sel_start.max(sel_end)));
-    if in_fence(text, a) {
+    let b = if b > a && text.get(..b).is_some_and(|t| t.ends_with('\n')) { b - 1 } else { b };
+    (line_at(text, a).0, line_at(text, b).1)
+}
+
+/// ¿La línea abre o cierra un bloque de código?
+fn is_fence(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("```") || t.starts_with("~~~")
+}
+
+/// Reescribe las líneas `[first, last)`: `f` da, por línea, su principio nuevo y cuántos bytes del
+/// viejo sustituye (`None`: se queda igual). La selección sigue a su texto (dentro del principio
+/// viejo: al inicio del texto). `None` si no cambió nada.
+fn rewrite_lines(
+    text: &str,
+    (first, last): (usize, usize),
+    (sel_start, sel_end): (usize, usize),
+    mut f: impl FnMut(&str) -> Option<(String, usize)>,
+) -> Option<Edit> {
+    let mut out = String::with_capacity(text.len() + 64);
+    out.push_str(text.get(..first)?);
+    // Por línea: (inicio y largo del principio antes; inicio y largo del principio después).
+    let mut spans: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut at = first;
+    for (n, line) in text.get(first..last)?.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let (lead, cut) = f(line).unwrap_or_default();
+        spans.push((at, cut, out.len(), lead.len()));
+        out.push_str(&lead);
+        out.push_str(line.get(cut..)?);
+        at += line.len() + 1;
+    }
+    out.push_str(text.get(last..)?);
+    if out == text {
         return None;
     }
-    let (first, _) = line_at(text, a);
-    let (_, last) = line_at(text, b);
-    let block = text.get(first..last)?;
-    let lines: Vec<&str> = block.split('\n').take(10_000).collect();
-    let all_same = lines.iter().all(|l| strip_kind(l).2 == Some(kind));
-    // Por línea: (inicio y largo del prefijo antes; inicio y largo del prefijo después).
-    let mut spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(lines.len());
-    let mut new_lines = Vec::with_capacity(lines.len());
-    let (mut old_pos, mut new_pos) = (first, first);
-    for (n, l) in lines.iter().enumerate() {
-        let (indent, body, _) = strip_kind(l);
-        let line = if all_same {
-            format!("{indent}{body}")
-        } else {
-            match kind {
-                LineKind::Bullet => format!("{indent}- {body}"),
-                LineKind::Ordered => format!("{indent}{}. {body}", n + 1),
-                LineKind::Task => format!("{indent}- [ ] {body}"),
-                LineKind::Heading(h) => format!("{}{} {body}", indent, "#".repeat(usize::from(h.clamp(1, 6)))),
-            }
-        };
-        spans.push((old_pos, l.len() - body.len(), new_pos, line.len() - body.len()));
-        old_pos += l.len() + 1;
-        new_pos += line.len() + 1;
-        new_lines.push(line);
-    }
-    let mut out = String::with_capacity(text.len() + 16);
-    out.push_str(text.get(..first)?);
-    out.push_str(&new_lines.join("\n"));
-    out.push_str(text.get(last..)?);
-    // El cursor sigue a su texto (dentro del prefijo viejo: al inicio del texto).
     let moved = |byte: usize| -> usize {
         let nb = match spans.iter().rev().find(|(os, ..)| *os <= byte) {
             Some(&(os, op, ns, np)) => ns + np + (byte - os).saturating_sub(op),
@@ -337,24 +358,174 @@ pub fn set_line_kind(text: &str, sel_start: usize, sel_end: usize, kind: LineKin
     Some(Edit { text: out, sel_start: s0, sel_end: s1 })
 }
 
+/// Pone (o quita, si todas ya lo son) el tipo de línea en las líneas de la selección. Las líneas
+/// en blanco entre párrafos, el código, las tablas y las reglas se quedan como están; dentro de una
+/// cita, la marca va después de su `> `.
+pub fn set_line_kind(text: &str, sel_start: usize, sel_end: usize, kind: LineKind) -> Option<Edit> {
+    let range = line_range(text, sel_start, sel_end);
+    let block = text.get(range.0..range.1)?;
+    let fenced = in_fence(text, range.0);
+    let quote = |l: &str| l.get(..quote_lead(l)).unwrap_or("").len();
+    // ¿Qué líneas cambian? Un renglón vacío, solo si no hay otra cosa elegida (el del cursor).
+    let mut fence = fenced;
+    let mut takes: Vec<bool> = Vec::new();
+    let mut blanks: Vec<bool> = Vec::new();
+    for l in block.split('\n') {
+        let inner = l.get(quote(l)..).unwrap_or("");
+        let t = inner.trim();
+        let mut ok = true;
+        if is_fence(inner) {
+            fence = !fence;
+            ok = false;
+        } else if fence || t.starts_with('|') || (quote(l) > 0 && t.starts_with("[!")) {
+            ok = false;
+        } else if t.len() >= 3 && ["-", "*", "_"].iter().any(|c| t.replace(' ', "").replace(c, "").is_empty()) {
+            // Una regla (`---`).
+            ok = false;
+        }
+        blanks.push(ok && t.is_empty());
+        takes.push(ok && !t.is_empty());
+    }
+    if !takes.contains(&true)
+        && let Some(k) = blanks.iter().position(|b| *b)
+        && let Some(x) = takes.get_mut(k)
+    {
+        *x = true;
+    }
+    if !takes.contains(&true) {
+        return None;
+    }
+    let all_same = block
+        .split('\n')
+        .zip(&takes)
+        .filter(|(_, t)| **t)
+        .all(|(l, _)| strip_kind(l.get(quote(l)..).unwrap_or("")).2 == Some(kind));
+    let mut takes = takes.into_iter();
+    let mut n = 0usize;
+    rewrite_lines(text, range, (sel_start, sel_end), |l| {
+        if !takes.next().unwrap_or(false) {
+            return None;
+        }
+        let q = quote(l);
+        let (indent, body, _) = strip_kind(l.get(q..)?);
+        n += 1;
+        let mark = if all_same {
+            indent
+        } else {
+            match kind {
+                LineKind::Bullet => format!("{indent}- "),
+                LineKind::Ordered => format!("{indent}{n}. "),
+                LineKind::Task => format!("{indent}- [ ] "),
+                LineKind::Heading(h) => format!("{} ", "#".repeat(usize::from(h.clamp(1, 6)))),
+            }
+        };
+        Some((format!("{}{mark}", l.get(..q)?), l.len() - body.len()))
+    })
+}
+
+/// Cita (`> `) en las líneas de la selección; si todas lo son, la quita. Las líneas en blanco de en
+/// medio también se citan, para que quede una sola cita.
+pub fn toggle_quote(text: &str, sel_start: usize, sel_end: usize) -> Option<Edit> {
+    let range = line_range(text, sel_start, sel_end);
+    if in_fence(text, range.0) {
+        return None;
+    }
+    let block = text.get(range.0..range.1)?;
+    let quoted = |l: &str| l.trim_start().starts_with('>');
+    let empty = block.trim().is_empty();
+    let all = !empty && block.split('\n').filter(|l| !l.trim().is_empty()).all(quoted);
+    rewrite_lines(text, range, (sel_start, sel_end), |l| {
+        if all {
+            let t = l.trim_start();
+            let rest = t.strip_prefix("> ").or_else(|| t.strip_prefix('>'))?;
+            Some((String::new(), l.len() - rest.len()))
+        } else if quoted(l) {
+            None
+        } else if l.is_empty() && !empty {
+            Some((">".into(), 0))
+        } else {
+            Some(("> ".into(), 0))
+        }
+    })
+}
+
+/// Las líneas de la selección como bloque de código (con sus líneas en blanco alrededor); si la
+/// selección está dentro de uno, le quita las cercas.
+pub fn toggle_code_block(text: &str, sel_start: usize, sel_end: usize) -> Option<Edit> {
+    let (first, last) = line_range(text, sel_start, sel_end);
+    let (a, b) = (byte_of(text, sel_start), byte_of(text, sel_end));
+    if in_fence(text, first) || is_fence(text.get(first..last)?.lines().next().unwrap_or("")) {
+        // La cerca que abre (en esta línea o arriba) y la que cierra.
+        let mut open = None;
+        let mut at = 0usize;
+        for l in text.split_inclusive('\n') {
+            let end = at + l.len();
+            if is_fence(l) {
+                match open {
+                    None => open = Some((at, end)),
+                    Some((os, oe)) => {
+                        if first >= os && first < end {
+                            let inside = text.get(oe..at)?;
+                            let out = format!("{}{inside}{}", text.get(..os)?, text.get(end..)?);
+                            let moved = |x: usize| char_of(&out, os + x.clamp(oe, at) - oe);
+                            return Some(Edit { sel_start: moved(a), sel_end: moved(b), text: out });
+                        }
+                        open = None;
+                    }
+                }
+            }
+            at = end;
+        }
+        // Sin cerrar: solo se quita la que abre.
+        let (os, oe) = open?;
+        let out = format!("{}{}", text.get(..os)?, text.get(oe..)?);
+        let moved = |x: usize| char_of(&out, os + x.max(oe) - oe);
+        return Some(Edit { sel_start: moved(a), sel_end: moved(b), text: out });
+    }
+    let body = text.get(first..last)?;
+    // Una cerca más larga que las que haya dentro.
+    let run = body.lines().map(|l| l.trim_start().chars().take_while(|c| *c == '`').count()).max().unwrap_or(0);
+    let fence = "`".repeat(run.max(2) + 1);
+    let mut out = text.get(..first)?.trim_end_matches(['\n', '\r']).to_string();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(&fence);
+    out.push('\n');
+    let start = out.len();
+    out.push_str(body);
+    out.push('\n');
+    out.push_str(&fence);
+    let rest = text.get(last..)?;
+    let after = rest.trim_start_matches(['\n', '\r']);
+    if after.is_empty() {
+        out.push_str(rest);
+    } else {
+        out.push_str("\n\n");
+        out.push_str(after);
+    }
+    let moved = |x: usize| char_of(&out, start + x.clamp(first, last) - first);
+    Some(Edit { sel_start: moved(a), sel_end: moved(b), text: out })
+}
+
 /// Tab (o Mayús+Tab con `outdent`) en un elemento de lista: dos espacios más o menos al principio.
 pub fn indent(text: &str, cursor: usize, outdent: bool) -> Option<Edit> {
     let at = byte_of(text, cursor);
     if in_fence(text, at) {
         return None;
     }
-    if let Some(e) = in_quote(text, cursor, |t, c| indent(t, c, outdent)) {
-        return e;
-    }
+    // Una lista dentro de una cita (`>   - …`): la sangría va tras la marca de cita.
     let (start, end) = line_at(text, at);
-    let line = text.get(start..end)?;
+    let whole = text.get(start..end)?;
+    let q = quote_lead(whole);
+    let line = whole.get(q..)?;
     let p = prefix(line)?;
     if p.marker == "> " {
         return None;
     }
-    let (add, remove) = indent_amounts(text, start, &p);
+    let (add, remove) = indent_amounts(text, start, q > 0, &p);
     let mut out = String::with_capacity(text.len() + 8);
-    out.push_str(text.get(..start)?);
+    out.push_str(text.get(..start + q)?);
     let delta: isize = if outdent {
         let remove = p.indent.len().min(remove);
         if remove == 0 {
@@ -363,12 +534,15 @@ pub fn indent(text: &str, cursor: usize, outdent: bool) -> Option<Edit> {
         out.push_str(line.get(remove..)?);
         -(remove as isize)
     } else {
+        if add == 0 {
+            return None;
+        }
         out.push_str(&" ".repeat(add));
         out.push_str(line);
         add as isize
     };
     out.push_str(text.get(end..)?);
-    let c = cursor.saturating_add_signed(delta).max(char_of(text, start));
+    let c = cursor.saturating_add_signed(delta).max(char_of(text, start + q));
     Some(Edit { text: out, sel_start: c, sel_end: c })
 }
 
@@ -376,7 +550,7 @@ pub fn indent(text: &str, cursor: usize, outdent: bool) -> Option<Edit> {
 /// bajo el elemento de arriba hace falta el ancho de su marca (`1. ` son 3, `10. ` 4, `- ` 2; si no,
 /// Markdown no la toma como subnivel de una lista numerada); para sacarla, volver a la sangría de su
 /// padre.
-fn indent_amounts(text: &str, start: usize, p: &Prefix) -> (usize, usize) {
+fn indent_amounts(text: &str, start: usize, quoted: bool, p: &Prefix) -> (usize, usize) {
     let mine = p.indent.len();
     let above: Vec<Prefix> = text
         .get(..start)
@@ -384,15 +558,17 @@ fn indent_amounts(text: &str, start: usize, p: &Prefix) -> (usize, usize) {
         .lines()
         .rev()
         .take(500)
-        .filter_map(prefix)
+        .take_while(|l| (quote_lead(l) > 0) == quoted)
+        .filter_map(|l| prefix(l.get(quote_lead(l)..)?))
         .filter(|q| q.marker != "> ")
         .collect();
-    // El hermano de arriba (misma sangría): su marca da cuánto meterse.
+    // El hermano de arriba (misma sangría): su marca da cuánto meterse. Sin él (el primero de su
+    // nivel) no hay bajo quién meterse: con más sangría Markdown dejaría de verlo como lista.
     let add = above
         .iter()
         .take_while(|q| q.indent.len() >= mine)
         .find(|q| q.indent.len() == mine)
-        .map_or(2, |q| q.marker.len());
+        .map_or(0, |q| q.marker.len());
     // El padre (menos sangría): volver a su sangría.
     let remove = above.iter().find(|q| q.indent.len() < mine).map_or(mine.min(2), |q| mine - q.indent.len());
     (add, remove)
@@ -410,24 +586,63 @@ pub fn indent_lines(text: &str, sel_start: usize, sel_end: usize, outdent: bool)
     if !text.get(first..last_end).is_some_and(|t| t.contains('\n')) {
         return indent(text, sel_start, outdent);
     }
-    // Las líneas, de abajo arriba (así no se mueven las de arriba).
-    let mut starts: Vec<usize> = vec![first];
-    starts.extend(text.get(first..last_end)?.match_indices('\n').map(|(i, _)| first + i + 1).take(5_000));
-    let mut out = text.to_string();
+    // De arriba abajo; lo que cuelga de un elemento se mueve con él (conserva la jerarquía).
+    let mut out = text.get(..first)?.to_string();
     let mut changed = false;
-    for s in starts.into_iter().rev() {
-        let c = char_of(&out, s);
-        if let Some(e) = indent(&out, c, outdent) {
-            out = e.text;
-            changed = true;
+    // El último elemento movido por su cuenta: (sangría que tenía, cuánto se movió).
+    let mut root: Option<(usize, usize)> = None;
+    let mut fence = in_fence(text, first);
+    for (n, line) in text.get(first..last_end)?.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let q = quote_lead(line);
+        let inner = line.get(q..)?;
+        fence ^= is_fence(inner);
+        let Some(p) = prefix(inner).filter(|p| p.marker != "> " && !fence) else {
+            out.push_str(line);
+            continue;
+        };
+        let mine = p.indent.len();
+        let by = match root {
+            Some((r, by)) if mine > r => by,
+            _ => {
+                let (add, remove) = indent_amounts(&out, out.len(), q > 0, &p);
+                let by = if outdent { remove } else { add };
+                root = Some((mine, by));
+                by
+            }
+        };
+        out.push_str(line.get(..q)?);
+        if outdent {
+            let by = by.min(mine);
+            changed |= by > 0;
+            out.push_str(inner.get(by..)?);
+        } else {
+            changed |= by > 0;
+            out.push_str(&" ".repeat(by));
+            out.push_str(inner);
         }
     }
+    out.push_str(text.get(last_end..)?);
     if !changed {
         return None;
     }
     let delta = out.chars().count() as isize - text.chars().count() as isize;
     let end = char_of(text, last_end).saturating_add_signed(delta);
     Some(Edit { text: out, sel_start: char_of(text, first), sel_end: end })
+}
+
+/// ¿La línea del cursor es un elemento de una lista (también dentro de una cita)? Ahí Tab es
+/// siempre de la lista, aunque ya no pueda sangrar más.
+pub fn in_list(text: &str, cursor: usize) -> bool {
+    let at = byte_of(text, cursor);
+    if in_fence(text, at) {
+        return false;
+    }
+    let (start, end) = line_at(text, at);
+    let line = text.get(start..end).unwrap_or("");
+    prefix(line.get(quote_lead(line)..).unwrap_or("")).is_some_and(|p| p.marker != "> ")
 }
 
 /// Vuelve a numerar las listas numeradas (`1.`, `2.`… por nivel; cada lista conserva su primer
@@ -793,6 +1008,76 @@ mod tests {
         assert!(code_exit("párrafo\n\n", 10).is_none());
     }
 
+    /// Regresión (dueño 2026-12-28): varios párrafos elegidos y «lista numerada» — todos, sin tocar
+    /// las líneas en blanco, el código ni las tablas.
+    #[test]
+    fn line_kind_covers_every_selected_paragraph() {
+        let t = "uno\n\ndos\n\ntres\n";
+        let n = t.chars().count();
+        let e = set_line_kind(t, 0, n, LineKind::Ordered).unwrap();
+        assert_eq!(e.text, "1. uno\n\n2. dos\n\n3. tres\n");
+        let back = set_line_kind(&e.text, 0, e.sel_end, LineKind::Ordered).unwrap();
+        assert_eq!(back.text, t, "otra vez: se quita y queda igual que antes");
+        let t = "a\n\n```\nx\n```\n\n| a |\n| - |\n\n---\n\nb";
+        let e = set_line_kind(t, 0, t.chars().count(), LineKind::Bullet).unwrap();
+        assert_eq!(e.text, "- a\n\n```\nx\n```\n\n| a |\n| - |\n\n---\n\n- b");
+        // En una línea en blanco, la del cursor; en una cita, tras su marca.
+        let e = set_line_kind("a\n\n\n\nb", 3, 3, LineKind::Task).unwrap();
+        assert_eq!((e.text.as_str(), e.sel_end), ("a\n\n- [ ] \n\nb", 9));
+        assert_eq!(set_line_kind("> cita", 6, 6, LineKind::Bullet).unwrap().text, "> - cita");
+        assert!(set_line_kind("> [!NOTE] x", 11, 11, LineKind::Bullet).is_none());
+        // Hasta el principio de la línea siguiente (triple clic): esa no.
+        assert_eq!(set_line_kind("a\nb", 0, 2, LineKind::Bullet).unwrap().text, "- a\nb");
+    }
+
+    #[test]
+    fn quote_covers_the_selection_and_keeps_it() {
+        let t = "uno\n\ndos";
+        let e = toggle_quote(t, 1, 8).unwrap();
+        assert_eq!((e.text.as_str(), e.sel_start, e.sel_end), ("> uno\n>\n> dos", 3, 13));
+        let back = toggle_quote(&e.text, e.sel_start, e.sel_end).unwrap();
+        assert_eq!((back.text.as_str(), back.sel_start, back.sel_end), (t, 1, 8));
+        assert_eq!(toggle_quote("", 0, 0).unwrap().text, "> ");
+        assert!(toggle_quote("```\nx", 5, 5).is_none());
+    }
+
+    #[test]
+    fn code_block_wraps_the_lines_and_unwraps() {
+        let t = "uno\ndos\ntres\n";
+        let e = toggle_code_block(t, 4, 7).unwrap();
+        assert_eq!(e.text, "uno\n\n```\ndos\n```\n\ntres\n");
+        let sel: String = e.text.chars().skip(e.sel_start).take(e.sel_end - e.sel_start).collect();
+        assert_eq!(sel, "dos");
+        let back = toggle_code_block(&e.text, e.sel_start, e.sel_end).unwrap();
+        assert_eq!(back.text, "uno\n\ndos\n\ntres\n");
+        assert!(toggle_code_block("~~~\nx\n~~~", 4, 5).is_some_and(|e| e.text == "x\n"));
+    }
+
+    #[test]
+    fn indenting_many_keeps_the_hierarchy() {
+        let t = "- a\n- b\n  - c\n- d";
+        let e = indent_lines(t, 4, t.chars().count(), false).unwrap();
+        assert_eq!(e.text, "- a\n  - b\n    - c\n  - d");
+        assert_eq!(indent_lines(&e.text, e.sel_start, e.sel_end, true).unwrap().text, t);
+    }
+
+    #[test]
+    fn enter_on_an_empty_nested_item_goes_up_a_level() {
+        let t = "- a\n  - ";
+        let e = on_enter(t, 8).unwrap();
+        assert_eq!((e.text.as_str(), e.sel_end), ("- a\n- ", 6));
+        assert_eq!(on_enter(&e.text, 6).unwrap().text, "- a\n");
+    }
+
+    /// Tab no mete un elemento más de un nivel bajo el de arriba (con más, deja de ser lista).
+    #[test]
+    fn tab_stops_one_level_below() {
+        assert!(indent("- a", 3, false).is_none(), "el primero no tiene bajo quién");
+        assert!(indent("1. a\n   1. b", 12, false).is_none());
+        assert_eq!(indent("- a\n  - b\n  - c", 15, false).unwrap().text, "- a\n  - b\n    - c");
+        assert!(in_list("- a", 3) && in_list("> 1. a", 6) && !in_list("a", 1) && !in_list("```\n- a", 7));
+    }
+
     #[test]
     fn line_kind_shortcuts_set_and_toggle() {
         let e = set_line_kind("uno\ndos", 0, 7, LineKind::Ordered).unwrap();
@@ -900,6 +1185,15 @@ mod tests {
             let _ = indent(&text, c, true);
             let e = toggle_wrap(&text, c, d, "**");
             proptest::prop_assert!(e.sel_end <= e.text.chars().count());
+            for e in [
+                set_line_kind(&text, c, d, LineKind::Ordered),
+                set_line_kind(&text, c, d, LineKind::Heading(2)),
+                toggle_quote(&text, c, d),
+                toggle_code_block(&text, c, d),
+                indent_lines(&text, c, d, false),
+            ].into_iter().flatten() {
+                proptest::prop_assert!(e.sel_start.max(e.sel_end) <= e.text.chars().count());
+            }
             let l = link(&text, c, d);
             proptest::prop_assert!(l.sel_end <= l.text.chars().count());
         }

@@ -696,6 +696,27 @@ fn dropping_an_image_file_copies_and_inserts_it() {
     assert!(!h.state().text.contains("notas"));
 }
 
+/// Regresión (2026-12-28): el botón Imagen abre un selector que se lleva el foco, y la imagen elegida
+/// acababa al final del documento; va donde estaba el cursor.
+#[test]
+fn an_image_chosen_without_focus_goes_to_the_caret() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let src = outside.path().join("logo.png");
+    image::RgbaImage::from_pixel(5, 5, image::Rgba([0, 90, 180, 255])).save(&src).unwrap();
+    let mut h = image_harness("uno\n\ndos\n", dir.path().to_path_buf());
+    h.run_steps(2);
+    block_cursor_at(&mut h, 2);
+    let ctx = h.ctx.clone();
+    if let Some(f) = ctx.memory(|m| m.focused()) {
+        ctx.memory_mut(|m| m.surrender_focus(f));
+    }
+    h.run_steps(2);
+    h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped(src)));
+    h.run_steps(4);
+    assert_eq!(h.state().text, "uno\n\n![logo](img/logo.png)\n\ndos\n");
+}
+
 // --- Menús de `/` y `[[`, enlaces y plantillas (como IureEditor 1.x) ---
 
 struct Notes;

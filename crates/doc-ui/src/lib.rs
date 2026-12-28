@@ -266,6 +266,90 @@ pub(crate) fn marks(text: &str) -> wys::Marks {
     wys::Marks::new(text, analyze(text).1)
 }
 
+/// La viñeta o el número (y la casilla) de la línea de lista que empieza en `ls`, desde el
+/// principio de su línea.
+fn item_marks(text: &str, ls: usize, set: &mut dyn FnMut(std::ops::Range<usize>, &dyn Fn(&mut Fmt))) {
+    let line = text.get(ls..).and_then(|t| t.lines().next()).unwrap_or("");
+    // Dentro de una cita, la línea empieza con `> ` (o varios): solo eso se salta; la sangría de la
+    // lista es del elemento.
+    let mut quote = 0usize;
+    while let Some(rest) = line.get(quote..) {
+        let t = rest.trim_start_matches(' ');
+        if !t.starts_with('>') {
+            break;
+        }
+        quote += rest.len() - t.len() + 1;
+        if line.get(quote..).is_some_and(|r| r.starts_with(' ')) {
+            quote += 1;
+        }
+    }
+    let Some(p) = line.get(quote..).and_then(edit::prefix) else { return };
+    let at = ls + quote;
+    let m0 = at + p.indent.len();
+    set(m0..at + p.len, &|x| x.bullet = true);
+    if !p.indent.is_empty() {
+        set(at..m0, &|x| x.indent = true);
+    }
+    let ordered = p.number.is_some();
+    match p.task {
+        Some(done) => {
+            if !ordered {
+                set(m0..m0 + p.marker.len(), &|x| x.deco = DECO_TASK_DASH);
+            }
+            let b0 = m0 + p.marker.len();
+            let kind = if done { DECO_TASK_DONE } else { DECO_TASK };
+            set(b0..b0 + 3, &|x| x.deco = kind);
+            if done {
+                let end = text.get(at + p.len..).and_then(|t| t.find('\n')).map_or(text.len(), |n| at + p.len + n);
+                set(at + p.len..end, &|x| x.done = true);
+            }
+        }
+        None if !ordered => set(m0..m0 + 1, &|x| x.deco = DECO_BULLET),
+        None => {}
+    }
+}
+
+/// Elementos de lista aún sin texto justo debajo de otra línea (recién hechos con Intro y Tab):
+/// CommonMark no los ve como lista —`- uno` y `  - ` es un título; `   1. `, texto—, y se dibujaban
+/// sin sangría. Devuelve el texto para el analizador, con esas líneas en blanco (mismo largo), y
+/// dónde empieza cada una.
+fn empty_items(text: &str) -> (std::borrow::Cow<'_, str>, Vec<usize>) {
+    let mut starts = Vec::new();
+    let mut masked = String::new();
+    let mut at = 0usize;
+    let mut copied = 0usize;
+    let mut fence = false;
+    // ¿La línea de arriba tiene texto?, ¿hay una lista abierta arriba?
+    let (mut above, mut list) = (false, false);
+    for raw in text.split_inclusive('\n') {
+        let line = raw.trim_end_matches(['\n', '\r']);
+        let q = edit::quote_lead(line);
+        let inner = line.get(q..).unwrap_or("");
+        let t = inner.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fence = !fence;
+        } else if !fence && let Some(p) = edit::prefix(inner).filter(|p| p.marker != "> ") {
+            let empty = inner.get(p.len..).unwrap_or("").trim().is_empty() && p.task.is_none();
+            if empty && above && (list || p.indent.is_empty()) {
+                starts.push(at);
+                masked.push_str(text.get(copied..at + q).unwrap_or(""));
+                masked.push_str(&" ".repeat(inner.len()));
+                copied = at + line.len();
+            }
+            list = true;
+        } else if !t.is_empty() && !inner.starts_with(' ') {
+            list = false;
+        }
+        above = !t.is_empty();
+        at += raw.len();
+    }
+    if starts.is_empty() {
+        return (text.into(), starts);
+    }
+    masked.push_str(text.get(copied..).unwrap_or(""));
+    (masked.into(), starts)
+}
+
 /// Formatos byte a byte del texto y los pares de marcas en línea que se ocultan.
 fn analyze(text: &str) -> (Vec<Fmt>, Vec<wys::Span>) {
     use wys::{Kind, Span};
@@ -287,7 +371,8 @@ fn analyze(text: &str) -> (Vec<Fmt>, Vec<wys::Span>) {
     let mut paints: Vec<(bool, u32, usize, usize)> = Vec::new();
     // Tramos de texto corriente: la barra de un escape (`\<`) queda fuera de ellos.
     let mut texts: Vec<std::ops::Range<usize>> = Vec::new();
-    for (ev, r) in Parser::new_ext(text, opts).into_offset_iter() {
+    let (parsed, empties) = empty_items(text);
+    for (ev, r) in Parser::new_ext(&parsed, opts).into_offset_iter() {
         let slice = text.get(r.clone()).unwrap_or("");
         if matches!(ev, Event::Text(_)) && code_lang.is_none() {
             texts.push(r.clone());
@@ -427,51 +512,8 @@ fn analyze(text: &str) -> (Vec<Fmt>, Vec<wys::Span>) {
                 }
             }
             Event::Start(Tag::Item) => {
-                // La viñeta o el número (y la casilla), desde el principio de su línea.
                 let ls = text.get(..r.start).and_then(|b| b.rfind('\n')).map_or(0, |i| i + 1);
-                let line = text.get(ls..).and_then(|t| t.lines().next()).unwrap_or("");
-                // Dentro de una cita, la línea empieza con `> ` (o varios): solo eso se salta; la
-                // sangría de la lista es del elemento.
-                let mut quote = 0usize;
-                while let Some(rest) = line.get(quote..) {
-                    let t = rest.trim_start_matches(' ');
-                    if !t.starts_with('>') {
-                        break;
-                    }
-                    quote += rest.len() - t.len() + 1;
-                    if line.get(quote..).is_some_and(|r| r.starts_with(' ')) {
-                        quote += 1;
-                    }
-                }
-                let inner = line.get(quote..).unwrap_or("");
-                if let Some(p) = edit::prefix(inner) {
-                    let at = ls + quote;
-                    let m0 = at + p.indent.len();
-                    set(m0..at + p.len, &|x| x.bullet = true);
-                    if !p.indent.is_empty() {
-                        set(at..m0, &|x| x.indent = true);
-                    }
-                    let ordered = p.number.is_some();
-                    match p.task {
-                        Some(done) => {
-                            if !ordered {
-                                set(m0..m0 + p.marker.len(), &|x| x.deco = DECO_TASK_DASH);
-                            }
-                            let b0 = m0 + p.marker.len();
-                            let kind = if done { DECO_TASK_DONE } else { DECO_TASK };
-                            set(b0..b0 + 3, &|x| x.deco = kind);
-                            if done {
-                                let end = text
-                                    .get(at + p.len..)
-                                    .and_then(|t| t.find('\n'))
-                                    .map_or(text.len(), |n| at + p.len + n);
-                                set(at + p.len..end, &|x| x.done = true);
-                            }
-                        }
-                        None if !ordered => set(m0..m0 + 1, &|x| x.deco = DECO_BULLET),
-                        None => {}
-                    }
-                }
+                item_marks(text, ls, &mut set);
             }
             Event::Start(Tag::Table(_)) => {
                 // Los `|` y la fila de alineación, tenues.
@@ -585,6 +627,9 @@ fn analyze(text: &str) -> (Vec<Fmt>, Vec<wys::Span>) {
             Event::Start(Tag::MetadataBlock(_)) => set(r, &|x| x.marker = true),
             _ => {}
         }
+    }
+    for ls in empties {
+        item_marks(text, ls, &mut set);
     }
     // Escapes (`\<`, `\*`…): la barra es una marca más (UX-37; dueño 2026-12-11: al responder, lo
     // citado salía lleno de `\`). Es escape si va justo antes de un texto que empieza con un signo
@@ -1035,6 +1080,16 @@ pub(crate) fn take_shortcut(i: &mut egui::InputState, mods: Modifiers, key: Key)
     }
 }
 
+/// ¿Antes de `at` (carácter) solo hay espacios en su línea, fuera de un bloque de código?
+fn at_line_start(text: &str, at: usize) -> bool {
+    let t = text.trim_start();
+    if t.starts_with("```") || t.starts_with("~~~") {
+        return false;
+    }
+    let before: String = text.chars().take(at).collect();
+    before.rsplit('\n').next().is_none_or(|l| l.trim().is_empty())
+}
+
 /// La tecla del editor que toca (antes de que la vea el `TextEdit`).
 fn editor_key(ui: &Ui, text: &str, sel: (usize, usize)) -> Option<Edit> {
     let (a, b) = sel;
@@ -1073,16 +1128,25 @@ fn editor_key(ui: &Ui, text: &str, sel: (usize, usize)) -> Option<Edit> {
         }
         // Mayús+Tab primero: `consume_key` sin modificadores también acepta Mayús. Con varias
         // líneas elegidas, todas.
-        if let Some(e) = edit::indent_lines(text, a, b, true)
-            && i.consume_key(Modifiers::SHIFT, Key::Tab)
-        {
-            return Some(e);
-        }
-        if !i.modifiers.shift
-            && let Some(e) = edit::indent_lines(text, a, b, false)
-            && i.consume_key(Modifiers::NONE, Key::Tab)
-        {
-            return Some(e);
+        let tab = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Tab, pressed: true, .. }));
+        if tab {
+            if let Some(e) = edit::indent_lines(text, a, b, true)
+                && i.consume_key(Modifiers::SHIFT, Key::Tab)
+            {
+                return Some(e);
+            }
+            if !i.modifiers.shift
+                && let Some(e) = edit::indent_lines(text, a, b, false)
+                && i.consume_key(Modifiers::NONE, Key::Tab)
+            {
+                return Some(e);
+            }
+            // Un elemento que ya no puede moverse, o el principio de un párrafo (un tabulador ahí lo
+            // volvería código en Markdown): la tecla no hace nada.
+            if edit::in_list(text, a) || edit::in_list(text, b) || at_line_start(text, a) {
+                i.consume_key(Modifiers::SHIFT, Key::Tab);
+                i.consume_key(Modifiers::NONE, Key::Tab);
+            }
         }
         // Negrita, cursiva, tachado y enlace: en [`wys_ui::pre_keys`] (no dejan marcas a la vista).
         None
@@ -1806,6 +1870,20 @@ mod tests {
         assert!(f.get(at + 1).is_some_and(|x| x.indent), "sangría dentro de la cita");
         let (job, _) = layout_job_spell("- a\n  - b\n", &test_style(), 400.0, None, None, None);
         assert!(job.sections.iter().any(|x| x.leading_space > 5.0), "la sangría se ve más ancha");
+    }
+
+    /// Regresión (dueño 2026-12-28): Intro y Tab en una lista. El subelemento, aún vacío, se veía sin
+    /// sangría (y el de arriba, como título): parecía solo un renglón nuevo.
+    #[test]
+    fn an_empty_nested_item_is_already_indented() {
+        for t in ["- uno\n  - ", "1. uno\n   1. ", "- [ ] uno\n  - [ ] ", "- uno\n  - \n- tres", "> - uno\n>   - "] {
+            let f = formats(t);
+            let line = t.find('\n').unwrap() + 1 + if t.starts_with('>') { 2 } else { 0 };
+            assert!(f[line].indent, "{t:?}: sangría");
+            assert!(f[line + t[line..].len() - t[line..].trim_start().len()].bullet, "{t:?}: marca");
+            assert!(f.iter().all(|x| x.heading == 0), "{t:?}: nada es título");
+        }
+        assert!(formats("Título\n---").iter().any(|x| x.heading == 2), "un título subrayado sigue siéndolo");
     }
 
     #[test]

@@ -157,17 +157,14 @@ pub fn tools(ui: &mut Ui, tools: &[Tool]) -> Option<Pressed> {
                 b(ui, Fmt::Icon(Icon::Tasks), pick("Task list", "Lista de tareas"), ed(E::Line(LineKind::Task)));
             }
             Tool::Quote => b(ui, Fmt::Draw(Glyph::Quote), pick("Quote", "Cita"), ed(E::Quote)),
-            Tool::CodeBlock => b(
-                ui,
-                Fmt::Text("{ }", TextStyle::Mono),
-                pick("Code block", "Bloque de código"),
-                ed(E::Insert("\n```\n\n```\n".into())),
-            ),
+            Tool::CodeBlock => {
+                b(ui, Fmt::Text("{ }", TextStyle::Mono), pick("Code block", "Bloque de código"), ed(E::CodeBlock))
+            }
             Tool::Rule => b(
                 ui,
                 Fmt::Draw(Glyph::Rule),
                 pick("Horizontal rule", "Línea horizontal"),
-                ed(E::Insert("\n\n---\n\n".into())),
+                ed(E::Block { md: "---".into(), caret: None }),
             ),
             Tool::Link => b(ui, Fmt::Icon(Icon::Hyperlink), pick("Link", "Enlace"), ed(E::Link)),
             Tool::Image => b(ui, Fmt::Draw(Glyph::Image), pick("Insert image…", "Insertar imagen…"), Pressed::Other(t)),
@@ -175,13 +172,20 @@ pub fn tools(ui: &mut Ui, tools: &[Tool]) -> Option<Pressed> {
                 ui,
                 Fmt::Draw(Glyph::Table),
                 pick("Table", "Tabla"),
-                ed(E::Insert("\n\n| Columna 1 | Columna 2 |\n| --- | --- |\n|  |  |\n\n".into())),
+                ed(E::Block {
+                    md: pick(
+                        "| Column 1 | Column 2 |\n| --- | --- |\n|  |  |",
+                        "| Columna 1 | Columna 2 |\n| --- | --- |\n|  |  |",
+                    )
+                    .into(),
+                    caret: Some(0),
+                }),
             ),
             Tool::Diagram => b(
                 ui,
                 Fmt::Draw(Glyph::Diagram),
                 pick("Diagram (Mermaid)", "Diagrama (Mermaid)"),
-                ed(E::Insert("\n\n```mermaid\nflowchart LR\n  A[Inicio] --> B[Fin]\n```\n\n".into())),
+                ed(E::Block { md: "```mermaid\nflowchart LR\n  A[Inicio] --> B[Fin]\n```".into(), caret: None }),
             ),
         }
     }

@@ -380,6 +380,13 @@ struct State {
     cell: Option<(u64, usize, usize)>,
     /// Celda que toma el foco cuando se dibuje.
     cell_focus: Option<(u64, usize, usize)>,
+    /// Lo que se selecciona en esa celda (caracteres); si no, el cursor va al final.
+    cell_select: Option<(usize, usize)>,
+    /// La última celda con el foco, mientras ningún bloque lo tome después: la barra de formato, al
+    /// pulsarla, ya se llevó el foco.
+    last_cell: Option<(u64, usize, usize)>,
+    /// Dónde se dibujó el documento: un clic fuera (la barra, un panel) no quita la selección.
+    rect: Option<egui::Rect>,
     /// Diagramas dibujados (texturas), compartida con los hilos que dibujan.
     diagrams: crate::diagrams::Cache,
     /// Buscar y reemplazar.
@@ -989,11 +996,12 @@ enum SpanOp {
 }
 
 /// Toma (antes que los campos) las teclas y el portapapeles que actúan sobre la selección.
-fn span_input(ui: &Ui, a: usize, head: usize) -> Option<SpanOp> {
+/// `inside`: el botón se pulsó sobre el documento.
+fn span_input(ui: &Ui, a: usize, head: usize, inside: bool) -> Option<SpanOp> {
     use egui::Event;
     use span::Move;
     ui.input_mut(|i| {
-        if i.pointer.any_pressed() && !i.modifiers.shift {
+        if inside && !i.modifiers.shift {
             return Some(SpanOp::Clear);
         }
         let mut op = None;
@@ -1461,6 +1469,7 @@ pub fn show_hooks(ui: &mut Ui, id: Id, text: &mut String, hint: &str, hooks: Hoo
                 *text = t;
                 st.blocks = Blocks::new(text);
                 st.focus = Some(st.blocks.at_offset(at));
+                st.span = None;
                 changed = true;
             }
         }
@@ -1483,6 +1492,9 @@ pub fn show_hooks(ui: &mut Ui, id: Id, text: &mut String, hint: &str, hooks: Hoo
         st.blocks = Blocks::new(text);
         st.hash = h;
         st.focus = keep.map(|g| st.blocks.at_offset(g));
+        st.forget_cursor();
+        st.caret = st.focus;
+        st.anchor = st.focus;
         st.history.clear();
     }
     // Pegar HTML como Markdown (fuera de los bloques de código), antes que la selección y los
@@ -1552,8 +1564,11 @@ pub fn show_hooks(ui: &mut Ui, id: Id, text: &mut String, hint: &str, hooks: Hoo
                     i.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
                     i.events.push(egui::Event::Paste(md));
                 });
+            } else if st.caret.is_some() || st.last_cell.is_some() {
+                // Sin foco (se lo llevó el selector de archivos): donde estaba el cursor.
+                changed |= apply_edit(ui.ctx(), id, &mut st, text, ExternalEdit::Block { md, caret: None });
             } else if let Some(last) = st.blocks.chunks.last() {
-                // Sin foco: al final del documento.
+                // Nunca hubo cursor: al final del documento.
                 st.focus = Some((last.uid, last.content.chars().count()));
                 st.pending_paste = Some(format!("\n\n{md}"));
             }
@@ -1582,15 +1597,30 @@ pub fn show_hooks(ui: &mut Ui, id: Id, text: &mut String, hint: &str, hooks: Hoo
         }
     }
     // Selección entre bloques: Ctrl+A la crea; con ella, teclas y portapapeles son del editor.
-    if !st.active {
-        st.span = None;
-    }
-    if st.active && st.span.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::A)) {
+    // (En una celda de tabla, Ctrl+A es de la celda.)
+    if st.active
+        && st.span.is_none()
+        && st.cell.is_none()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::A))
+    {
         let n = text.chars().count();
         st.span = (n > 0).then_some((0, n));
     }
+    // Los atajos de formato y Tab, sobre todo lo seleccionado (no solo el bloque del cursor).
+    if st.active
+        && st.span.is_some()
+        && let Some(e) = span_format(ui)
+    {
+        changed |= apply_edit(ui.ctx(), id, &mut st, text, e);
+    }
     if let Some((a, head)) = st.span {
-        let op = span_input(ui, a, head);
+        let inside =
+            ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None }).is_some_and(|p| {
+                st.rect.is_none_or(|r| r.contains(p)) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())
+            });
+        // Sin el foco (en la barra, en otro panel) la selección sigue, pero las teclas no son suyas.
+        let op = if st.active { span_input(ui, a, head, inside) } else { inside.then_some(SpanOp::Clear) };
+        let acted = op.is_some();
         let mut put = |st: &mut State, text: &mut String, with: &str| {
             let (new, cur) = span::replace(text, a, head, with);
             let before = std::mem::replace(text, new);
@@ -1624,7 +1654,9 @@ pub fn show_hooks(ui: &mut Ui, id: Id, text: &mut String, hint: &str, hooks: Hoo
             Some(SpanOp::Clear) => st.span = None,
             None => {}
         }
-        ui.ctx().request_repaint();
+        if acted {
+            ui.ctx().request_repaint();
+        }
     }
     // Buscar (Ctrl+F) y reemplazar (Ctrl+H).
     if st.active || st.find.open {
@@ -1674,6 +1706,9 @@ pub fn show_hooks(ui: &mut Ui, id: Id, text: &mut String, hint: &str, hooks: Hoo
     let select_uid = st.select.map(|x| x.0);
     let shift = ui.input(|i| i.modifiers.shift);
     let pointer_busy = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    // El cuadro de un clic en otro lado (la barra de formato): egui le quita el foco al campo aunque
+    // se le acabe de dar, así que lo pendiente se vuelve a poner en el siguiente.
+    let clicking = ui.input(|i| i.pointer.any_pressed() || i.pointer.any_released());
     let row_h = (style.size * crate::LINE_SPACING).max(1.0);
     let gap = (style.size * 0.75).round();
     // Antes de un título, más aire (como en un documento): un título va con lo que le sigue.
@@ -1684,7 +1719,7 @@ pub fn show_hooks(ui: &mut Ui, id: Id, text: &mut String, hint: &str, hooks: Hoo
     let mut placed: Vec<(usize, egui::Pos2, Arc<egui::Galley>)> = Vec::new();
     // Arrastre que sale de su bloque: (bloque, ancla en él, puntero).
     let mut dragging: Option<(usize, usize, egui::Pos2)> = None;
-    egui::ScrollArea::vertical().id_salt(id.with("scroll")).auto_shrink([false, false]).show_viewport(
+    let area = egui::ScrollArea::vertical().id_salt(id.with("scroll")).auto_shrink([false, false]).show_viewport(
         ui,
         |ui, viewport| {
             // El texto en una columna de documento centrada (como un procesador de textos): con
@@ -1903,13 +1938,21 @@ pub fn show_hooks(ui: &mut Ui, id: Id, text: &mut String, hint: &str, hooks: Hoo
                             focus_to = Some(if at == 0 { (0, 0) } else { (grid.rows.len().saturating_sub(1), 0) });
                             st.focus = None;
                         }
-                        if focus_to.is_some() {
-                            st.cell_focus = None;
+                        let cell_select = st.cell_select.filter(|_| focus_to.is_some());
+                        if let Some((r, cc)) = focus_to {
+                            if clicking {
+                                st.cell_focus = Some((uid, r, cc));
+                                ui.ctx().request_repaint();
+                            } else {
+                                st.cell_focus = None;
+                                st.cell_select = None;
+                            }
                         }
                         let bar = st.cell.and_then(|(u, r, cc)| (u == uid).then_some((r, cc))).or(focus_to);
-                        let out = table_ui::show(ui, fid, &grid, &style, focus_to, bar);
+                        let out = table_ui::show(ui, fid, &grid, &style, focus_to, cell_select, bar);
                         if let Some((r, cc)) = out.focused.or(focus_to) {
                             st.cell = Some((uid, r, cc));
+                            st.last_cell = st.cell;
                             active = true;
                         }
                         if let Some((r, cc)) = out.focus_next {
@@ -1991,7 +2034,11 @@ pub fn show_hooks(ui: &mut Ui, id: Id, text: &mut String, hint: &str, hooks: Hoo
                         s.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
                         s.store(ui.ctx(), fid);
                         ui.memory_mut(|m| m.request_focus(fid));
-                        st.select = None;
+                        if clicking {
+                            ui.ctx().request_repaint();
+                        } else {
+                            st.select = None;
+                        }
                     }
                     if focused && act.is_none() {
                         act = block_key(ui, fid, &st.blocks, i);
@@ -2202,6 +2249,19 @@ pub fn show_hooks(ui: &mut Ui, id: Id, text: &mut String, hint: &str, hooks: Hoo
                             );
                         }
                     }
+                    // Lo seleccionado se sigue viendo mientras el foco está en otra parte (un menú de
+                    // la barra, el asistente): es sobre lo que actuarán.
+                    if !focused
+                        && st.span.is_none()
+                        && st.last_cell.is_none()
+                        && let (Some((cu, p)), Some((au, q))) = (st.caret, st.anchor)
+                        && cu == uid
+                        && au == uid
+                        && p != q
+                        && !ui.memory(|m| m.has_focus(fid))
+                    {
+                        paint_span(ui, &out.galley, out.galley_pos, p.min(q).min(len), p.max(q).min(len), false);
+                    }
                     // Las coincidencias de la búsqueda en este bloque.
                     if finding && let Some(starts) = starts.as_ref() {
                         let s0 = starts.get(i).copied().unwrap_or(0);
@@ -2250,11 +2310,20 @@ pub fn show_hooks(ui: &mut Ui, id: Id, text: &mut String, hint: &str, hooks: Hoo
                         st.caret = Some((uid, primary));
                         let secondary = out.state.cursor.char_range().map_or(primary, |x| x.secondary.index.0);
                         st.anchor = Some((uid, secondary));
+                        st.last_cell = None;
                     }
                     placed.push((i, out.galley_pos, Arc::clone(&out.galley)));
                     if wanted.is_some() {
                         out.response.response.scroll_to_me(None);
-                        st.focus = None;
+                        // El emergente del enlace toma el foco para su dirección: no se le quita.
+                        if clicking && !crate::wys_ui::editing_link(ui, fid) {
+                            ui.ctx().request_repaint();
+                        } else {
+                            st.focus = None;
+                        }
+                    }
+                    if crate::wys_ui::editing_link(ui, fid) && select_uid == Some(uid) {
+                        st.select = None;
                     }
                     if g > 0.0 {
                         ui.add_space(g);
@@ -2320,6 +2389,7 @@ pub fn show_hooks(ui: &mut Ui, id: Id, text: &mut String, hint: &str, hooks: Hoo
             });
         },
     );
+    st.rect = Some(area.inner_rect);
     st.active = active;
     if !active {
         st.cell = None;
@@ -2406,11 +2476,42 @@ pub enum ExternalEdit {
     Paint(edit::Paint, Option<String>),
     /// Cambia la selección por este texto (sin selección, lo escribe en el cursor).
     Replace(String),
+    /// Las líneas de la selección (o la del cursor) como bloque de código; dentro de uno, lo quita.
+    CodeBlock,
+    /// Un bloque (tabla, regla, diagrama) en su propio párrafo tras la línea del cursor, sin partir
+    /// lo escrito. El cursor queda en el carácter `caret` del bloque o, sin él, en un párrafo nuevo
+    /// debajo; en una tabla, en su primera celda.
+    Block { md: String, caret: Option<usize> },
+    /// Sangra las líneas de lista de la selección (`true`: les quita sangría).
+    Indent(bool),
 }
 
-/// Aplica `edit` en el cursor (o la selección) del editor `id` —el último que tuvo; sin cursor, al
-/// final—, como si se hubiera tecleado: un paso de deshacer y el cursor queda después (la selección
-/// sigue puesta al dar formato). `true` si cambió el texto.
+impl State {
+    /// El texto cambió por fuera: lo que se sabía del cursor ya no vale.
+    fn forget_cursor(&mut self) {
+        self.caret = None;
+        self.anchor = None;
+        self.span = None;
+        self.select = None;
+        self.cell = None;
+        self.cell_focus = None;
+        self.cell_select = None;
+        self.last_cell = None;
+    }
+
+    /// El foco vuelve a donde estaba (tras pulsar un botón que no cambió nada).
+    fn refocus(&mut self) {
+        if let Some((_, head)) = self.span {
+            self.focus = Some(self.blocks.at_offset(head));
+        } else if let Some((u, p)) = self.caret {
+            match self.anchor.filter(|a| a.0 == u && a.1 != p) {
+                Some((_, q)) => self.select = Some((u, q, p)),
+                None => self.focus = Some((u, p)),
+            }
+        }
+    }
+}
+
 /// Lleva el cursor del editor `id` al carácter `at` del documento (y lo muestra): el esquema de una
 /// app, un resultado de búsqueda.
 pub fn focus_offset(ctx: &egui::Context, id: Id, text: &str, at: usize) {
@@ -2422,6 +2523,7 @@ pub fn focus_offset(ctx: &egui::Context, id: Id, text: &str, at: usize) {
         st.history.clear();
     }
     let f = st.blocks.at_offset(at.min(text.chars().count()));
+    st.forget_cursor();
     st.caret = Some(f);
     st.anchor = Some(f);
     st.focus = Some(f);
@@ -2460,6 +2562,8 @@ pub fn select_all(ctx: &egui::Context, id: Id, text: &str) {
     }
     let n = text.chars().count();
     st.span = (n > 0).then_some((0, n));
+    // Con el foco, para que copiar, borrar o teclear actúen sobre ella (sin mover la vista).
+    st.focus = st.caret.filter(|c| st.blocks.index_of(c.0).is_some()).or(st.blocks.chunks.first().map(|c| (c.uid, 0)));
     ctx.data_mut(|d| d.insert_temp(id, st));
     ctx.request_repaint();
 }
@@ -2491,173 +2595,403 @@ pub fn selection(ctx: &egui::Context, id: Id, text: &str) -> Option<(usize, usiz
     (anchor != caret).then_some((anchor.min(caret), anchor.max(caret)))
 }
 
+/// Aplica `edit` en el cursor (o la selección, también la que cruza bloques) del editor `id` —el
+/// último que tuvo; sin cursor, al final—, como si se hubiera tecleado: un paso de deshacer, y el
+/// foco vuelve al documento con la selección puesta o el cursor donde se sigue escribiendo. `true`
+/// si cambió el texto.
 pub fn apply_external(ctx: &egui::Context, id: Id, text: &mut String, edit: ExternalEdit) -> bool {
     let mut st = ctx.data_mut(|d| d.remove_temp::<State>(id)).unwrap_or_default();
     let h = hash_str(text);
     if st.hash != h || st.blocks.chunks.is_empty() {
         st.blocks = Blocks::new(text);
         st.hash = h;
-        st.caret = None;
+        st.forget_cursor();
         st.history.clear();
     }
+    let changed = apply_edit(ctx, id, &mut st, text, edit);
+    ctx.data_mut(|d| d.insert_temp(id, st));
+    ctx.request_repaint();
+    changed
+}
+
+/// El atajo de formato (o Tab) de este cuadro, para una selección entre bloques.
+fn span_format(ui: &Ui) -> Option<ExternalEdit> {
+    use edit::LineKind as K;
+    let cmd = egui::Modifiers::COMMAND;
+    let shift_cmd = egui::Modifiers { shift: true, ..cmd };
+    let alt_cmd = egui::Modifiers { alt: true, ..cmd };
+    ui.input_mut(|i| {
+        for (key, kind) in [(Key::Num7, K::Ordered), (Key::Num8, K::Bullet), (Key::Num9, K::Task)] {
+            if crate::take_shortcut(i, shift_cmd, key) {
+                return Some(ExternalEdit::Line(kind));
+            }
+        }
+        for (key, n) in [(Key::Num1, 1u8), (Key::Num2, 2), (Key::Num3, 3)] {
+            if crate::take_shortcut(i, alt_cmd, key) {
+                return Some(ExternalEdit::Line(K::Heading(n)));
+            }
+        }
+        if i.consume_key(shift_cmd, Key::X) {
+            return Some(ExternalEdit::Wrap("~~".into()));
+        }
+        if i.consume_key(shift_cmd, Key::K) {
+            return Some(ExternalEdit::Link);
+        }
+        if i.consume_key(cmd, Key::B) {
+            return Some(ExternalEdit::Wrap("**".into()));
+        }
+        if i.consume_key(cmd, Key::I) {
+            return Some(ExternalEdit::Wrap("*".into()));
+        }
+        // Mayús+Tab primero: sin modificadores también acepta Mayús.
+        if i.consume_key(egui::Modifiers::SHIFT, Key::Tab) {
+            return Some(ExternalEdit::Indent(true));
+        }
+        i.consume_key(egui::Modifiers::NONE, Key::Tab).then_some(ExternalEdit::Indent(false))
+    })
+}
+
+fn byte_of(text: &str, chars: usize) -> usize {
+    text.char_indices().nth(chars).map_or(text.len(), |(b, _)| b)
+}
+
+fn char_of(text: &str, byte: usize) -> usize {
+    text.get(..byte).map_or(0, |p| p.chars().count())
+}
+
+/// Sin caracteres de control (lo que llega de fuera).
+fn printable(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect()
+}
+
+/// Dónde empieza la palabra antes de `at` (bytes).
+fn word_start(text: &str, at: usize) -> usize {
+    let head = text.get(..at).unwrap_or_default().trim_end_matches([' ', '\t']);
+    head.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(b, c)| b + c.len_utf8())
+}
+
+/// Pone o quita un formato en línea a `[a, b)` (caracteres). `None`: nada que cambiar.
+fn restyle(text: &str, a: usize, b: usize, style: &crate::wys::Style<'_>) -> Option<edit::Edit> {
+    let (t, x, y) = crate::marks(text).restyle(text, byte_of(text, a), byte_of(text, b), style)?;
+    Some(edit::Edit { sel_start: char_of(&t, x), sel_end: char_of(&t, y), text: t })
+}
+
+/// La edición, en la celda de tabla donde estaba el cursor. `None`: no había, o no es cosa de una
+/// celda (un bloque nuevo va tras la tabla).
+fn cell_edit(ctx: &egui::Context, id: Id, st: &mut State, text: &mut String, edit: &ExternalEdit) -> Option<bool> {
+    use crate::wys::Style;
+    let (uid, r, c) = st.last_cell.filter(|_| st.span.is_none())?;
+    let i = st.blocks.index_of(uid)?;
+    let chunk = st.blocks.chunks.get(i).filter(|c| !c.raw)?;
+    let mut grid = table_of(&chunk.content)?;
+    let end = chunk.content.chars().count();
+    let cell = grid.rows.get(r)?.get(c)?.clone();
+    let n = cell.chars().count();
+    let range = TextEditState::load(ctx, table_ui::cell_id(id.with(("block", uid)), r, c))
+        .and_then(|s| s.cursor.char_range())
+        .map_or((n, n), |x| (x.primary.index.0.min(n), x.secondary.index.0.min(n)));
+    let (a, b) = (range.0.min(range.1), range.0.max(range.1));
+    let put = |a: usize, b: usize, with: &str| {
+        let mut t = cell.clone();
+        t.replace_range(byte_of(&cell, a)..byte_of(&cell, b), with);
+        let at = a + with.chars().count();
+        Some(edit::Edit { text: t, sel_start: at, sel_end: at })
+    };
+    let new = match edit {
+        ExternalEdit::Insert(t) | ExternalEdit::Replace(t) if !t.contains('\n') => {
+            put(if matches!(edit, ExternalEdit::Replace(_)) { a } else { b }, b, &printable(t))
+        }
+        ExternalEdit::Block { .. } | ExternalEdit::CodeBlock | ExternalEdit::Insert(_) | ExternalEdit::Replace(_) => {
+            st.last_cell = None;
+            st.caret = Some((uid, end));
+            st.anchor = st.caret;
+            return None;
+        }
+        ExternalEdit::Undo | ExternalEdit::Redo => return None,
+        ExternalEdit::DeleteWord => put(char_of(&cell, word_start(&cell, byte_of(&cell, b))), b, ""),
+        ExternalEdit::Wrap(m) if a == b => Some(edit::toggle_wrap(&cell, a, b, m)),
+        ExternalEdit::Wrap(m) => restyle(&cell, a, b, &Style::Mark(m)),
+        ExternalEdit::Paint(k, color) => restyle(&cell, a, b, &Style::Paint(*k, color.as_deref())),
+        ExternalEdit::Link => Some(edit::link(&cell, a, b)),
+        ExternalEdit::Line(_) | ExternalEdit::Quote | ExternalEdit::Indent(_) | ExternalEdit::DeleteLine => None,
+    };
+    st.cell = Some((uid, r, c));
+    st.cell_focus = st.cell;
+    let Some(e) = new.filter(|e| e.text != cell) else {
+        st.cell_select = Some((a, b));
+        return Some(false);
+    };
+    st.cell_select = Some((e.sel_start, e.sel_end));
+    *grid.rows.get_mut(r)?.get_mut(c)? = e.text;
+    if let Some(ch) = st.blocks.chunks.get_mut(i) {
+        ch.content = grid.to_markdown();
+    }
+    let before = std::mem::replace(text, st.blocks.text());
+    st.history.record(&before, text, ctx.input(|i| i.time));
+    st.hash = hash_str(text);
+    Some(true)
+}
+
+/// Dónde (byte) va un bloque nuevo con el cursor en `at` (carácter): tras la línea del cursor en un
+/// párrafo, tras el bloque entero en lo demás (una lista, una cita, código, otra tabla) y antes si
+/// el cursor está al principio. `blank`: el cursor está en una línea vacía, ahí mismo.
+fn block_place(text: &str, at: usize, blank: bool) -> usize {
+    let b = Blocks::new(text);
+    let (uid, rel) = b.at_offset(at);
+    let Some(c) = b.index_of(uid).and_then(|i| b.chunks.get(i)).filter(|c| !blank && !c.content.is_empty()) else {
+        return byte_of(text, at);
+    };
+    let start = byte_of(text, b.offset_of(uid));
+    if rel == 0 {
+        return start;
+    }
+    let end = start + c.content.len();
+    let plain = c.content.lines().all(|l| edit::body_start(l) == 0 && !l.starts_with(['|', '<', ' ', '\t']))
+        && !c.content.starts_with("```")
+        && !c.content.starts_with("~~~");
+    let from = byte_of(text, at);
+    if plain { text.get(from..end).and_then(|t| t.find('\n')).map_or(end, |n| from + n) } else { end }
+}
+
+/// Aplica la edición sobre el estado del editor ([`apply_external`]).
+fn apply_edit(ctx: &egui::Context, id: Id, st: &mut State, text: &mut String, edit: ExternalEdit) -> bool {
+    use crate::wys::Style;
+    use crate::wys_ui::Request;
+    if let Some(done) = cell_edit(ctx, id, st, text, &edit) {
+        return done;
+    }
+    st.last_cell = None;
     let total = text.chars().count();
-    // Sin cursor: escribir va al final; dar formato, a la última línea con texto.
-    let formatting = matches!(
+    // Sin cursor: escribir va al final; lo demás, a la última línea con texto.
+    let raw = matches!(
         edit,
-        ExternalEdit::Wrap(_)
-            | ExternalEdit::Line(_)
-            | ExternalEdit::Quote
-            | ExternalEdit::Link
-            | ExternalEdit::Paint(..)
+        ExternalEdit::Insert(_) | ExternalEdit::Replace(_) | ExternalEdit::DeleteWord | ExternalEdit::DeleteLine
     );
-    let fallback = if formatting { text.trim_end_matches(['\n', '\r']).chars().count() } else { total };
-    let caret = st.caret.map_or(fallback, |(uid, pos)| st.blocks.offset_of(uid).saturating_add(pos)).min(total);
-    let anchor = st
-        .anchor
-        .filter(|a| st.caret.is_some_and(|c| c.0 == a.0))
-        .map_or(caret, |(uid, pos)| st.blocks.offset_of(uid).saturating_add(pos))
-        .min(total);
-    let (lo, hi) = (caret.min(anchor), caret.max(anchor));
+    let had_caret = st.caret.is_some();
+    if !had_caret && !raw {
+        let f = st.blocks.at_offset(text.trim_end_matches(['\n', '\r']).chars().count());
+        st.caret = Some(f);
+        st.anchor = Some(f);
+    }
+    let place = |st: &State, f: Option<Focus>, or: usize| {
+        f.map_or(or, |(uid, pos)| st.blocks.offset_of(uid).saturating_add(pos)).min(total)
+    };
+    let (mut anchor, mut caret) = match st.span {
+        Some((a, h)) => (a.min(total), h.min(total)),
+        None => {
+            let c = place(st, st.caret, total);
+            (place(st, st.anchor.filter(|a| st.caret.is_some_and(|c| c.0 == a.0)), c), c)
+        }
+    };
+    let (mut lo, mut hi) = (caret.min(anchor), caret.max(anchor));
+
     // UX-37: el enlace se pide en su emergente y el formato sin selección espera a lo que se
     // escriba (nada de `[texto](url)` ni `****` a la vista): lo atiende el bloque del cursor.
     let ask = match &edit {
-        ExternalEdit::Link => Some(crate::wys_ui::Request::Link),
-        ExternalEdit::Wrap(mark) if lo == hi => Some(crate::wys_ui::Request::Wrap(mark.clone())),
+        ExternalEdit::Link => Some(Request::Link),
+        ExternalEdit::Wrap(mark) if lo == hi => Some(Request::Wrap(mark.clone())),
+        ExternalEdit::Paint(kind, Some(color)) if lo == hi => edit::hex_color(color).map(|c| {
+            let (open, close) = edit::paint_tags(*kind, &c);
+            Request::Around(open, close.to_string())
+        }),
         _ => None,
     };
-    if let (Some(ask), Some((uid, pos))) = (ask, st.caret) {
-        crate::wys_ui::request(ctx, id.with(("block", uid)), ask);
-        match st.anchor.filter(|a| a.0 == uid && a.1 != pos) {
-            Some((_, from)) => st.select = Some((uid, from, pos)),
-            None => st.focus = Some((uid, pos)),
+    if let Some(ask) = ask {
+        if lo < hi {
+            // Un enlace no cruza líneas: el texto elegido de la primera.
+            let (lb, hb) = (byte_of(text, lo), byte_of(text, hi));
+            let ls = text.get(..lb).and_then(|t| t.rfind('\n')).map_or(0, |i| i + 1);
+            let line = text.get(ls..).and_then(|t| t.split('\n').next()).unwrap_or("");
+            let from = lb.max(ls + edit::body_start(line));
+            let to = hb.min(ls + line.len()).max(from);
+            let f = st.blocks.at_offset(char_of(text, from));
+            st.anchor = Some(f);
+            st.caret = Some((f.0, f.1 + text.get(from..to).map_or(0, |t| t.chars().count())));
         }
-        ctx.data_mut(|d| d.insert_temp(id, st));
+        st.span = None;
+        if let Some((uid, _)) = st.caret {
+            crate::wys_ui::request(ctx, id.with(("block", uid)), ask);
+        }
+        st.refocus();
         return false;
     }
+
+    // Un párrafo vacío (recién abierto con Intro) no está en el texto: se escribe su línea para
+    // actuar en ella y no en el bloque de al lado.
+    let undo = matches!(edit, ExternalEdit::Undo | ExternalEdit::Redo);
+    let empty =
+        st.caret.filter(|_| st.span.is_none() && !undo).map(|c| c.0).filter(|u| {
+            st.blocks.index_of(*u).and_then(|i| st.blocks.chunks.get(i)).is_some_and(|c| c.content.is_empty())
+        });
+    let mut work = text.clone();
+    if let Some(uid) = empty {
+        let mut b = st.blocks.clone();
+        if let Some(c) = b.index_of(uid).and_then(|i| b.chunks.get_mut(i)) {
+            c.content.push('x');
+        }
+        work = b.text();
+        caret = b.offset_of(uid);
+        let at = byte_of(&work, caret);
+        if work.get(at..at + 1) == Some("x") {
+            work.remove(at);
+        }
+        (anchor, lo, hi) = (caret, caret, caret);
+    }
+
     // Selección que dejar puesta tras la edición (caracteres del documento).
     let mut keep: Option<(usize, usize)> = None;
-    let byte = |chars: usize, t: &str| t.char_indices().nth(chars).map_or(t.len(), |(b, _)| b);
-    let before = text.clone();
-    let now = ctx.input(|i| i.time);
-    let at = byte(caret, text);
-    let undo = matches!(edit, ExternalEdit::Undo | ExternalEdit::Redo);
+    // Un bloque nuevo: (dónde empieza, dónde va el cursor en él).
+    let mut block: Option<(usize, Option<usize>)> = None;
+    let mut below = false;
+    let mut take = |e: Option<edit::Edit>, work: &mut String| {
+        e.map(|e| {
+            keep = Some((e.sel_start, e.sel_end));
+            *work = e.text;
+            e.sel_end
+        })
+    };
+    // Código sin selección donde no hay un párrafo que convertir (una lista, una tabla…): uno vacío.
+    let edit = match edit {
+        ExternalEdit::CodeBlock if lo == hi && empty.is_none() => {
+            let (uid, _) = st.blocks.at_offset(caret);
+            let content =
+                st.blocks.index_of(uid).and_then(|i| st.blocks.chunks.get(i)).map_or("", |c| c.content.as_str());
+            let fenced = content.starts_with("```") || content.starts_with("~~~");
+            if !fenced && content.lines().any(|l| edit::body_start(l) > 0 || l.starts_with(['|', '<'])) {
+                ExternalEdit::Block { md: "```\n\n```".into(), caret: Some(4) }
+            } else {
+                ExternalEdit::CodeBlock
+            }
+        }
+        e => e,
+    };
     let new_caret = match edit {
         ExternalEdit::Replace(with) => {
-            let with: String = with.chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect();
-            let (lb, hb) = (byte(lo, text), byte(hi, text));
-            if lb == hb && with.is_empty() {
-                None
-            } else {
-                text.replace_range(lb..hb, &with);
-                Some(lo + with.chars().count())
-            }
+            let with = printable(&with);
+            (lo != hi || !with.is_empty()).then(|| {
+                let (lb, hb) = (byte_of(&work, lo), byte_of(&work, hi));
+                work.replace_range(lb..hb, &with);
+                below = with.ends_with('\n');
+                lo + with.chars().count()
+            })
         }
         ExternalEdit::Insert(ins) => {
-            let ins: String = ins.chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect();
-            if ins.is_empty() {
-                None
-            } else {
-                text.insert_str(at, &ins);
-                Some(caret + ins.chars().count())
-            }
+            let ins = printable(&ins);
+            (!ins.is_empty()).then(|| {
+                let at = byte_of(&work, caret);
+                below = ins.ends_with('\n');
+                // La línea en blanco que ya hay debajo no se repite.
+                let again = below && work.get(at..).is_some_and(|t| t.starts_with("\n\n"));
+                let ins = if again { ins.trim_end_matches('\n') } else { ins.as_str() };
+                work.insert_str(at, ins);
+                caret + ins.chars().count()
+            })
         }
+        ExternalEdit::DeleteWord | ExternalEdit::DeleteLine if empty.is_some() => None,
         ExternalEdit::DeleteWord => {
-            let head = text.get(..at).unwrap_or_default();
-            let trimmed = head.trim_end_matches([' ', '\t']);
-            let start =
-                trimmed.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(b, c)| b + c.len_utf8());
+            let at = byte_of(&work, caret);
+            let start = word_start(&work, at);
             (start < at).then(|| {
-                text.replace_range(start..at, "");
-                text.get(..start).map_or(0, |p| p.chars().count())
+                work.replace_range(start..at, "");
+                char_of(&work, start)
             })
         }
         ExternalEdit::DeleteLine => {
-            let start = text.get(..at).and_then(|p| p.rfind('\n')).map_or(0, |b| b + 1);
-            let end = text.get(at..).and_then(|r| r.find('\n')).map_or(text.len(), |b| at + b + 1);
+            let at = byte_of(&work, caret);
+            let start = work.get(..at).and_then(|p| p.rfind('\n')).map_or(0, |b| b + 1);
+            let end = work.get(at..).and_then(|r| r.find('\n')).map_or(work.len(), |b| at + b + 1);
             (start < end).then(|| {
-                text.replace_range(start..end, "");
-                text.get(..start).map_or(0, |p| p.chars().count())
+                work.replace_range(start..end, "");
+                char_of(&work, start)
             })
         }
-        ExternalEdit::Undo => st.history.undo(text).map(|b| text.get(..b).map_or(0, |p| p.chars().count())),
-        ExternalEdit::Redo => st.history.redo(text).map(|b| text.get(..b).map_or(0, |p| p.chars().count())),
-        ExternalEdit::Wrap(mark) => {
-            let e = edit::toggle_wrap(text, lo, hi, &mark);
-            keep = Some((e.sel_start, e.sel_end));
-            (e.text != *text).then(|| {
-                *text = e.text;
-                e.sel_end
-            })
-        }
-        ExternalEdit::Line(kind) => edit::set_line_kind(text, lo, hi, kind).map(|e| {
-            keep = Some((e.sel_start, e.sel_end));
-            *text = e.text;
-            e.sel_end
-        }),
+        ExternalEdit::Undo => st.history.undo(&mut work).map(|b| char_of(&work, b)),
+        ExternalEdit::Redo => st.history.redo(&mut work).map(|b| char_of(&work, b)),
+        ExternalEdit::Wrap(mark) => take(restyle(&work, lo, hi, &Style::Mark(&mark)), &mut work),
         ExternalEdit::Paint(kind, color) => {
-            let e = edit::paint(text, lo, hi, kind, color.as_deref());
-            keep = Some((e.sel_start, e.sel_end));
-            (e.text != *text).then(|| {
-                *text = e.text;
-                e.sel_end
+            take(restyle(&work, lo, hi, &Style::Paint(kind, color.as_deref())), &mut work)
+        }
+        ExternalEdit::Line(kind) => take(edit::set_line_kind(&work, anchor, caret, kind), &mut work),
+        ExternalEdit::Quote => take(edit::toggle_quote(&work, anchor, caret), &mut work),
+        ExternalEdit::CodeBlock => take(edit::toggle_code_block(&work, anchor, caret), &mut work),
+        ExternalEdit::Indent(outdent) => take(edit::indent_lines(&work, lo, hi, outdent), &mut work),
+        ExternalEdit::Block { md, caret: inner } => {
+            let md = printable(&md);
+            let md = md.trim_matches(['\n', '\r']);
+            (!md.is_empty()).then(|| {
+                let at = if had_caret { hi } else { hi.max(1) };
+                let p = block_place(&work, at, empty.is_some());
+                let head = work.get(..p).unwrap_or("").trim_end_matches(['\n', '\r']);
+                let tail = work.get(p..).unwrap_or("").trim_start_matches(['\n', '\r']);
+                let mut out = head.to_string();
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                let start = out.chars().count();
+                out.push_str(md);
+                out.push_str(if tail.is_empty() { "\n" } else { "\n\n" });
+                out.push_str(tail);
+                work = out;
+                block = Some((start, inner));
+                start
             })
         }
-        ExternalEdit::Link => {
-            let e = edit::link(text, lo, hi);
-            keep = Some((e.sel_start, e.sel_end));
-            (e.text != *text).then(|| {
-                *text = e.text;
-                e.sel_end
-            })
-        }
-        ExternalEdit::Quote => {
-            // Las líneas que toca la selección: si todas son cita, se quita `> `; si no, se pone.
-            let lb = byte(lo, text);
-            let hb = byte(hi, text);
-            let start = text.get(..lb).and_then(|p| p.rfind('\n')).map_or(0, |b| b + 1);
-            let end = text.get(hb..).and_then(|r| r.find('\n')).map_or(text.len(), |b| hb + b);
-            let region = text.get(start..end).unwrap_or_default().to_string();
-            let all = region.lines().all(|l| l.trim_start().starts_with('>'));
-            let new: Vec<String> = region
-                .split('\n')
-                .map(|l| {
-                    if all {
-                        let t = l.trim_start();
-                        t.strip_prefix("> ").or_else(|| t.strip_prefix('>')).unwrap_or(t).to_string()
-                    } else {
-                        format!("> {l}")
-                    }
-                })
-                .collect();
-            let joined = new.join("\n");
-            text.replace_range(start..end, &joined);
-            Some(text.get(..start + joined.len()).map_or(0, |p| p.chars().count()))
-        }
+        // Atendido arriba.
+        ExternalEdit::Link => None,
     };
-    let changed = new_caret.is_some();
-    if let Some(c) = new_caret {
-        if *text != before && !undo {
-            st.history.record(&before, text, now);
+    let Some(at) = new_caret else {
+        // Nada que cambiar: el documento recupera el foco, con lo que tenía.
+        if had_caret || !raw {
+            st.refocus();
         }
-        st.blocks = Blocks::new(text);
-        st.hash = hash_str(text);
-        let f = st.blocks.at_offset(c);
-        st.caret = Some(f);
-        st.anchor = Some(f);
-        st.focus = Some(f);
-        // La selección sigue puesta si cae en un bloque (negrita sobre lo seleccionado).
-        if let Some((a, b)) = keep.filter(|(a, b)| a != b) {
-            let (fa, fb) = (st.blocks.at_offset(a), st.blocks.at_offset(b));
-            if fa.0 == fb.0 {
-                st.select = Some((fa.0, fa.1, fb.1));
-                st.anchor = Some(fa);
-                st.focus = None;
-            }
-        }
-        ctx.request_repaint();
+        return false;
+    };
+    let before = std::mem::replace(text, work);
+    if *text != before && !undo {
+        st.history.record(&before, text, ctx.input(|i| i.time));
     }
-    ctx.data_mut(|d| d.insert_temp(id, st));
-    changed
+    st.blocks = Blocks::new(text);
+    st.hash = hash_str(text);
+    st.forget_cursor();
+    let mut f = st.blocks.at_offset(at);
+    let index = st.blocks.index_of(f.0);
+    if let Some((start, inner)) = block {
+        let table = index.and_then(|i| st.blocks.chunks.get(i)).and_then(|c| table_of(&c.content));
+        if let Some(g) = table {
+            // Lista para escribir: la primera celda, con su texto de muestra seleccionado.
+            let n = g.rows.first().and_then(|r| r.first()).map_or(0, |c| c.chars().count());
+            st.cell_focus = Some((f.0, 0, 0));
+            st.cell_select = Some((0, n));
+            st.last_cell = st.cell_focus;
+            return true;
+        }
+        match inner {
+            Some(n) => f = st.blocks.at_offset(start + n),
+            None => f = index.and_then(|i| st.blocks.break_after(i)).unwrap_or(f),
+        }
+    } else if below
+        && index
+            .and_then(|i| st.blocks.chunks.get(i))
+            .is_some_and(|c| !c.content.is_empty() && f.1 >= c.content.chars().count())
+    {
+        // Lo escrito acaba en un salto: se sigue en un párrafo nuevo, no pegado al anterior.
+        f = index.and_then(|i| st.blocks.break_after(i)).unwrap_or(f);
+    }
+    st.caret = Some(f);
+    st.anchor = Some(f);
+    st.focus = Some(f);
+    // La selección sigue puesta, en su bloque o entre varios.
+    if let Some((a, b)) = keep.filter(|(a, b)| a != b) {
+        let (fa, fb) = (st.blocks.at_offset(a), st.blocks.at_offset(b));
+        if fa.0 == fb.0 {
+            st.select = Some((fa.0, fa.1, fb.1));
+            st.anchor = Some(fa);
+            st.focus = None;
+        } else {
+            st.span = Some((a, b));
+        }
+    }
+    true
 }
 
 #[cfg(test)]

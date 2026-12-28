@@ -78,6 +78,15 @@ pub(crate) enum Guard {
     Edit(String, usize),
 }
 
+/// Un formato en línea para [`Marks::restyle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Style<'a> {
+    /// `**`, `*`, `~~`, `` ` ``: se pone, o se quita si todo lo tiene.
+    Mark(&'a str),
+    /// Color del texto o resaltado (`#RRGGBB`; `None` lo quita).
+    Paint(edit::Paint, Option<&'a str>),
+}
+
 /// Las marcas ocultas de un texto.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Marks {
@@ -235,11 +244,191 @@ impl Marks {
         at >= text.len() || self.touching(at).is_some_and(|s| s.end >= text.len())
     }
 
-    /// La selección sin las marcas de sus bordes (para poner o quitar formato a lo que se ve).
-    pub fn trim_selection(&self, a: usize, b: usize) -> (usize, usize) {
-        let a2 = self.touching(a).map_or(a, |s| s.end);
-        let b2 = self.touching(b).map_or(b, |s| s.start);
-        if a2 < b2 { (a2, b2) } else { (a, b) }
+    /// Pone o quita un formato en línea (`what`) a lo que se ve de `[a, b)`, como un procesador de
+    /// textos: cada línea lleva sus propias marcas (Markdown no las deja cruzar párrafos), sin tocar
+    /// viñetas, títulos ni espacios de los bordes; quitarlo a una parte de una negrita deja el resto
+    /// en negrita, y ponerlo a algo que ya la tiene en parte la extiende. `None`: nada que cambiar.
+    pub fn restyle(&self, text: &str, a: usize, b: usize, what: &Style) -> Option<(String, usize, usize)> {
+        if a >= b || b > text.len() || !text.is_char_boundary(a) || !text.is_char_boundary(b) {
+            return None;
+        }
+        let same = |s: &Span| {
+            let open = text.get(s.open.clone()).unwrap_or("");
+            match (what, s.kind) {
+                (Style::Mark(m), Kind::Emph) => {
+                    open == *m || (*m == "**" && open == "__") || (*m == "*" && open == "_")
+                }
+                (Style::Mark(m), Kind::Code) => m.starts_with('`'),
+                (Style::Paint(k, _), Kind::Paint) => {
+                    open.to_ascii_lowercase().starts_with("<mark") == (*k == edit::Paint::Highlight)
+                }
+                _ => false,
+            }
+        };
+        // Los trozos con texto de `[a, b)`, uno por línea.
+        let pieces = |a: usize, b: usize| -> Vec<Range<usize>> {
+            let mut out = Vec::new();
+            let mut ls = text.get(..a).and_then(|t| t.rfind('\n')).map_or(0, |i| i + 1);
+            while ls < b {
+                let line = text.get(ls..).and_then(|t| t.split('\n').next()).unwrap_or("");
+                let mut s = a.max(ls + edit::body_start(line));
+                let mut e = b.min(ls + line.len());
+                // Las marcas y los espacios de los bordes, fuera.
+                loop {
+                    let (s0, e0) = (s, e);
+                    if let Some(st) = self.touching(s).filter(|st| st.end > s) {
+                        s = st.end;
+                    }
+                    if let Some(st) = self.touching(e).filter(|st| st.start < e) {
+                        e = st.start;
+                    }
+                    if s >= e {
+                        break;
+                    }
+                    let seg = text.get(s..e).unwrap_or("");
+                    s += seg.len() - seg.trim_start().len();
+                    e = s.max(e - (seg.len() - seg.trim_end().len()));
+                    if (s, e) == (s0, e0) {
+                        break;
+                    }
+                }
+                // Una tabla en varias líneas o la marca de un aviso no llevan formato.
+                let t = line.get(edit::quote_lead(line)..).unwrap_or("").trim_start();
+                let skip = t.starts_with("[!") || (t.starts_with('|') && a < ls);
+                if s < e && !skip {
+                    out.push(s..e);
+                }
+                ls += line.len() + 1;
+            }
+            out
+        };
+        let mut segs = pieces(a, b);
+        if segs.is_empty() {
+            return None;
+        }
+        let touches = |s: &Span, r: &Range<usize>| s.open.end < r.end && s.close.start > r.start;
+        let covered = |r: &Range<usize>| {
+            text.get(r.clone()).is_some_and(|t| {
+                t.char_indices().all(|(k, ch)| {
+                    let i = r.start + k;
+                    ch.is_whitespace()
+                        || self.is_marker(i)
+                        || self.spans.iter().any(|s| same(s) && s.open.end <= i && i < s.close.start)
+                })
+            })
+        };
+        let remove = match what {
+            Style::Mark(_) => segs.iter().all(covered),
+            Style::Paint(_, c) => c.is_none(),
+        };
+        // Un trozo que corta otra marca (media negrita, parte de un código) la toma entera: si no,
+        // los pares quedarían cruzados.
+        for r in &mut segs {
+            for _ in 0..8 {
+                let before = r.clone();
+                for s in self.spans.iter().filter(|s| !same(s) && !s.close.is_empty()) {
+                    if !touches(s, r) {
+                        continue;
+                    }
+                    let inside = s.open.end <= r.start && r.end <= s.close.start;
+                    let around = r.start <= s.open.start && s.close.end <= r.end;
+                    // Quitar negrita a parte de lo que va, dentro de ella, en otra marca.
+                    let split = self.spans.iter().any(|m| {
+                        same(m) && touches(m, r) && m.open.end <= s.open.start && s.close.end <= m.close.start
+                    });
+                    if (inside && (s.kind == Kind::Code || split)) || (!inside && !around) {
+                        r.start = r.start.min(s.open.start);
+                        r.end = r.end.max(s.close.end);
+                    }
+                }
+                if *r == before {
+                    break;
+                }
+            }
+        }
+        let hit: Vec<&Span> = self.spans.iter().filter(|s| same(s) && segs.iter().any(|r| touches(s, r))).collect();
+        // Los tramos que quedan con marcas: (tramo, apertura, cierre).
+        let mut keep: Vec<(Range<usize>, String, String)> = Vec::new();
+        let extend = !remove && matches!(what, Style::Mark(_));
+        if extend {
+            let mut all: Vec<Range<usize>> = segs.clone();
+            for s in &hit {
+                all.extend(pieces(s.open.end, s.close.start));
+            }
+            all.sort_by_key(|r| r.start);
+            let mut joined: Vec<Range<usize>> = Vec::new();
+            for r in all {
+                match joined.last_mut() {
+                    Some(l) if r.start <= l.end => l.end = l.end.max(r.end),
+                    _ => joined.push(r),
+                }
+            }
+            segs = joined;
+        } else {
+            for s in &hit {
+                let (open, close) = (text.get(s.open.clone()).unwrap_or(""), text.get(s.close.clone()).unwrap_or(""));
+                let mut from = s.open.end;
+                let mut rest: Vec<Range<usize>> = Vec::new();
+                for r in segs.iter().filter(|r| touches(s, r)) {
+                    if from < r.start {
+                        rest.extend(pieces(from, r.start));
+                    }
+                    from = from.max(r.end);
+                }
+                if from < s.close.start {
+                    rest.extend(pieces(from, s.close.start));
+                }
+                keep.extend(rest.into_iter().map(|r| (r, open.to_string(), close.to_string())));
+            }
+        }
+        if !remove {
+            let (open, close) = match what {
+                Style::Mark(m) => (m.to_string(), m.to_string()),
+                Style::Paint(k, c) => {
+                    let (o, c) = edit::paint_tags(*k, &c.and_then(edit::hex_color)?);
+                    (o, c.to_string())
+                }
+            };
+            keep.extend(segs.into_iter().map(|r| (r, open.clone(), close.clone())));
+        }
+        // Se escriben: fuera las marcas viejas, dentro las nuevas.
+        let mut cuts: Vec<Range<usize>> = hit.iter().flat_map(|s| [s.open.clone(), s.close.clone()]).collect();
+        cuts.sort_by_key(|r| r.start);
+        cuts.dedup();
+        // (posición, ¿abre?, marca): en el mismo punto, primero los cierres.
+        let mut puts: Vec<(usize, bool, String)> = Vec::new();
+        for (r, open, close) in keep {
+            puts.push((r.start, true, open));
+            puts.push((r.end, false, close));
+        }
+        puts.sort_by_key(|p| (p.0, p.1));
+        let mut out = String::with_capacity(text.len() + 32);
+        let (mut na, mut nb) = (None, None);
+        let mut puts = puts.into_iter().peekable();
+        let mut cut = cuts.into_iter().peekable();
+        for (i, ch) in text.char_indices().chain(std::iter::once((text.len(), '\0'))) {
+            while let Some((_, opens, m)) = puts.next_if(|p| p.0 <= i) {
+                // La selección queda por dentro de las marcas.
+                if !opens && i >= b && nb.is_none() {
+                    nb = Some(out.len());
+                }
+                out.push_str(&m);
+            }
+            while cut.next_if(|c| c.end <= i).is_some() {}
+            let gone = cut.peek().is_some_and(|c| c.contains(&i));
+            if !gone && i >= a && na.is_none() {
+                na = Some(out.len());
+            }
+            if i >= b && nb.is_none() {
+                nb = Some(out.len());
+            }
+            if i < text.len() && !gone {
+                out.push(ch);
+            }
+        }
+        let na = na.unwrap_or(out.len());
+        let nb = nb.unwrap_or(out.len()).max(na);
+        (out != text).then_some((out, na, nb))
     }
 
     /// ¿Queda algo que se vea dentro de `sp` al borrar `[a, b)`?
@@ -764,6 +953,53 @@ mod tests {
         assert_eq!(m.space(4), None);
     }
 
+    /// Lo que se ve, con lo elegido entre `[` y `]`.
+    fn styled(t: &str, what: Style) -> String {
+        let a = t.find('⟦').unwrap();
+        let t = t.replacen('⟦', "", 1);
+        let b = t.find('⟧').unwrap();
+        let t = t.replacen('⟧', "", 1);
+        match marks(&t).restyle(&t, a, b, &what) {
+            Some((mut o, a, b)) => {
+                o.insert(b, '⟧');
+                o.insert(a, '⟦');
+                o
+            }
+            None => "=".into(),
+        }
+    }
+
+    /// Regresión (dueño 2026-12-28): la barra de formato sobre varios párrafos o sobre parte de una
+    /// negrita dejaba marcas cruzadas a la vista.
+    #[test]
+    fn restyling_works_like_a_word_processor() {
+        let b = Style::Mark("**");
+        assert_eq!(styled("a ⟦uno⟧ b", b), "a **⟦uno⟧** b");
+        assert_eq!(styled("a **⟦uno⟧** b", b), "a ⟦uno⟧ b");
+        assert_eq!(styled("a ⟦**uno**⟧ b", b), "a ⟦uno⟧ b");
+        assert_eq!(styled("a ⟦uno ⟧b", b), "a **⟦uno** ⟧b", "el espacio, fuera");
+        assert_eq!(styled("⟦uno\n\n- dos\n# tres⟧", b), "**⟦uno**\n\n- **dos**\n# **tres⟧**");
+        assert_eq!(styled("⟦**uno**\n\n- **dos**⟧", b), "⟦uno\n\n- dos⟧");
+        assert_eq!(styled("**uno ⟦dos⟧ tres**", b), "**uno** ⟦dos⟧ **tres**", "parte de una negrita");
+        assert_eq!(styled("⟦uno **dos** tres⟧", b), "**⟦uno dos tres⟧**");
+        assert_eq!(styled("⟦uno **dos⟧ tres**", b), "**⟦uno dos⟧ tres**");
+        // Cursiva sobre negrita: las dos.
+        assert_eq!(styled("**⟦uno⟧**", Style::Mark("*")), "***⟦uno⟧***");
+        assert_eq!(styled("***⟦uno⟧***", Style::Mark("*")), "**⟦uno⟧**");
+        // Negrita alrededor de un código, sin meter `**` en él.
+        assert_eq!(styled("a `⟦x⟧` b", b), "a **`⟦x⟧`** b");
+        let red = Style::Paint(edit::Paint::Color, Some("#ff0000"));
+        assert_eq!(
+            styled("⟦uno\n\ndos⟧", red),
+            "<span style=\"color: #FF0000\">⟦uno</span>\n\n<span style=\"color: #FF0000\">dos⟧</span>"
+        );
+        assert_eq!(
+            styled("⟦uno **<span style=\"color: #0000FF\">dos</span>**⟧", Style::Paint(edit::Paint::Color, None)),
+            "⟦uno **dos**⟧"
+        );
+        assert_eq!(styled("⟦   ⟧", b), "=");
+    }
+
     #[test]
     fn links_are_found_with_their_parts() {
         let t = "ver [aquí](https://x.mx) ya";
@@ -852,6 +1088,20 @@ mod tests {
 
         /// Texto cualquiera: nada falla y los índices quedan en su sitio.
         #[test]
+        fn restyling_keeps_the_text_and_can_be_undone(t in doc(), a in 0usize..300, b in 0usize..300) {
+            let at = |c: usize| t.char_indices().nth(c).map_or(t.len(), |(i, _)| i);
+            let (a, b) = (at(a.min(b)), at(a.max(b)));
+            for w in [Style::Mark("**"), Style::Mark("~~"), Style::Paint(edit::Paint::Color, Some("#112233"))] {
+                if let Some((o, x, y)) = marks(&t).restyle(&t, a, b, &w) {
+                    if clean(&t) {
+                        prop_assert_eq!(visible(&o), visible(&t), "{:?} {:?}", w, o);
+                    }
+                    prop_assert!(x <= y && y <= o.len() && o.is_char_boundary(x) && o.is_char_boundary(y));
+                }
+            }
+        }
+
+        #[test]
         fn hostile_text_is_safe(t in "\\PC{0,60}", a in 0usize..80, b in 0usize..80) {
             let m = marks(&t);
             let idx: Vec<usize> = t.char_indices().map(|(i, _)| i).chain([t.len()]).collect();
@@ -871,7 +1121,7 @@ mod tests {
             }
             let s = m.moved(&t, Some(a), b, Some(true));
             prop_assert!(t.is_char_boundary(s));
-            let _ = (m.space(a), m.trim_selection(a, b), m.link_at(&t, a), m.at_start(a), m.at_end(&t, a));
+            let _ = (m.space(a), m.link_at(&t, a), m.at_start(a), m.at_end(&t, a));
         }
     }
 }

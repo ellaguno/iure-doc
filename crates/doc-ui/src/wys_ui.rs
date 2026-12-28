@@ -47,6 +47,8 @@ pub(crate) fn marks_of(ui: &Ui, id: Id, text: &str) -> Arc<Marks> {
 pub(crate) enum Request {
     /// Poner o quitar unas marcas (`**`, `*`, `~~`, `` ` ``).
     Wrap(String),
+    /// Lo siguiente que se escriba va entre estas dos marcas (un color).
+    Around(String, String),
     /// Abrir el emergente del enlace.
     Link,
 }
@@ -76,7 +78,8 @@ struct Carry {
 struct Pending {
     hash: u64,
     caret: usize,
-    mark: String,
+    open: String,
+    close: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -113,16 +116,16 @@ fn eat_text(ui: &Ui) {
     ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
 }
 
-/// Antes del campo: las teclas que tocarían una marca oculta. Devuelve si cambió el texto y si se
-/// pidió el emergente del enlace. `menu`: hay un menú (`/`, `[[`) abierto y las teclas son suyas.
-pub(crate) fn pre_keys(ui: &Ui, id: Id, text: &mut String, menu: bool) -> (bool, bool) {
+/// Antes del campo: las teclas que tocarían una marca oculta. Devuelve si cambió el texto y, si se
+/// pidió el emergente del enlace, lo elegido (bytes). `menu`: hay un menú (`/`, `[[`) abierto y las teclas son suyas.
+pub(crate) fn pre_keys(ui: &Ui, id: Id, text: &mut String, menu: bool) -> (bool, Option<(usize, usize)>) {
     let req = ui.data_mut(|d| d.remove_temp::<Option<Request>>(request_id(id))).flatten();
     let focused = ui.memory(|m| m.has_focus(id));
     if !focused && req.is_none() {
-        return (false, false);
+        return (false, None);
     }
     let Some(range) = TextEditState::load(ui.ctx(), id).and_then(|s| s.cursor.char_range()) else {
-        return (false, false);
+        return (false, None);
     };
     let (pc, sc) = (range.primary.index.0, range.secondary.index.0);
     let (mut a, mut b) = (byte_of(text, pc.min(sc)), byte_of(text, pc.max(sc)));
@@ -141,6 +144,13 @@ pub(crate) fn pre_keys(ui: &Ui, id: Id, text: &mut String, menu: bool) -> (bool,
     // Formato: Ctrl+B, Ctrl+I, Ctrl+Mayús+X, o la barra.
     let shift_cmd = Modifiers { shift: true, ..Modifiers::COMMAND };
     let mut want_link = req == Some(Request::Link);
+    if let Some(Request::Around(open, close)) = req {
+        if a == b {
+            st.pending = Some(Pending { hash: h0, caret: a, open, close });
+            ui.data_mut(|d| d.insert_temp(state_id, st));
+        }
+        return (false, None);
+    }
     let mut wrap: Option<String> = match req {
         Some(Request::Wrap(m)) => Some(m),
         _ => None,
@@ -160,34 +170,28 @@ pub(crate) fn pre_keys(ui: &Ui, id: Id, text: &mut String, menu: bool) -> (bool,
     }
     if let Some(mark) = wrap.filter(|m| !m.is_empty()) {
         if a != b {
-            // A lo que se ve: sin las marcas de los bordes de la selección.
-            let (ta, tb) = marks.trim_selection(a, b);
-            let e = edit::toggle_wrap(text, char_of(text, ta), char_of(text, tb), &mark);
-            if e.text != *text {
-                *text = e.text;
+            // A lo que se ve, línea por línea.
+            if let Some((t, x, y)) = marks.restyle(text, a, b, &crate::wys::Style::Mark(&mark)) {
+                *text = t;
                 changed = true;
+                put_cursor(ui, id, text, x, y);
             }
-            a = byte_of(text, e.sel_start);
-            b = byte_of(text, e.sel_end);
-            put_cursor(ui, id, text, a, b);
         } else if st.carry.take().is_some() {
             // Ya fuera de la negrita (el espacio se quedó fuera): se deja de escribir en ella.
-        } else if st.pending.as_ref().is_some_and(|p| p.mark == mark) {
+        } else if st.pending.as_ref().is_some_and(|p| p.open == mark) {
             st.pending = None;
         } else if let Some(out) = marks.exit_of(text, a, &mark) {
             // Al final de la negrita: otra vez Ctrl+B sale de ella.
-            a = out;
-            b = out;
-            put_cursor(ui, id, text, a, b);
+            put_cursor(ui, id, text, out, out);
         } else if !marks.inside_mark(text, a, &mark) {
-            st.pending = Some(Pending { hash: h0, caret: a, mark });
+            st.pending = Some(Pending { hash: h0, caret: a, open: mark.clone(), close: mark });
         }
         ui.data_mut(|d| d.insert_temp(state_id, st));
-        return (changed, want_link);
+        return (changed, want_link.then_some((a, b)));
     }
     if !focused || menu {
         ui.data_mut(|d| d.insert_temp(state_id, st));
-        return (changed, want_link);
+        return (changed, want_link.then_some((a, b)));
     }
 
     let mut bksp = key_down(ui, Key::Backspace, false);
@@ -283,12 +287,12 @@ pub(crate) fn pre_keys(ui: &Ui, id: Id, text: &mut String, menu: bool) -> (bool,
             if let Some(p) = st.pending.take() {
                 if word {
                     // Lo primero que se escribe tras Ctrl+B: ya con sus marcas.
-                    let ins = format!("{}{t}{}", p.mark, p.mark);
+                    let ins = format!("{}{t}{}", p.open, p.close);
                     if text.is_char_boundary(a) {
                         text.insert_str(a, &ins);
                         eat_text(ui);
                         changed = true;
-                        a += p.mark.len() + t.len();
+                        a += p.open.len() + t.len();
                         put_cursor(ui, id, text, a, a);
                     }
                 }
@@ -324,7 +328,7 @@ pub(crate) fn pre_keys(ui: &Ui, id: Id, text: &mut String, menu: bool) -> (bool,
         }
     }
     ui.data_mut(|d| d.insert_temp(state_id, st));
-    (changed, want_link)
+    (changed, want_link.then_some((a, b)))
 }
 
 /// La flecha horizontal de este cuadro (antes de que la vea el campo): `Some(true)` derecha.
@@ -387,6 +391,11 @@ struct LinkState {
     shown: bool,
 }
 
+/// ¿Está abierto el emergente que edita un enlace del campo `id`?
+pub(crate) fn editing_link(ui: &Ui, id: Id) -> bool {
+    ui.data(|d| d.get_temp::<LinkState>(id.with("wys-link"))).is_some_and(|s| s.edit.is_some())
+}
+
 /// `[texto](dirección)` listo para el documento (sin dirección, solo el texto).
 pub(crate) fn link_markdown(label: &str, url: &str) -> String {
     let url: String = url.trim().chars().filter(|c| !c.is_control()).collect::<String>().replace(' ', "%20");
@@ -409,12 +418,12 @@ pub(crate) fn link_ui(
     id: Id,
     text: &mut String,
     out: &egui::text_edit::TextEditOutput,
-    want: bool,
+    want: Option<(usize, usize)>,
     reading: bool,
 ) -> bool {
     let state_id = id.with("wys-link");
     let mut st = ui.data(|d| d.get_temp::<LinkState>(state_id)).unwrap_or_default();
-    let idle = st.edit.is_none() && !st.shown && !want;
+    let idle = st.edit.is_none() && !st.shown && want.is_none();
     let focused = ui.memory(|m| m.has_focus(id));
     if idle && (!focused || !text.contains("](")) {
         return false;
@@ -426,10 +435,10 @@ pub(crate) fn link_ui(
         (byte_of(text, p.min(s)), byte_of(text, p.max(s)))
     });
     let marks = marks_of(ui, id, text);
-    if want
-        && st.edit.is_none()
+    // Lo elegido al pedirlo: el clic en la barra le quita el foco al campo y ya no lo tendría.
+    if st.edit.is_none()
         && !reading
-        && let Some((a, b)) = sel
+        && let Some((a, b)) = want.filter(|(a, b)| text.is_char_boundary(*a) && text.is_char_boundary(*b))
     {
         if let Some(l) = marks.link_at(text, a).or_else(|| marks.link_at(text, b)) {
             st.edit = Some(LinkEdit {
@@ -440,7 +449,12 @@ pub(crate) fn link_ui(
                 fresh: true,
                 existing: true,
             });
-        } else if !text.get(a..b).unwrap_or("").contains('\n') {
+        } else {
+            // Un enlace no cruza líneas: lo elegido de la primera, sin su viñeta.
+            let ls = text.get(..a).and_then(|t| t.rfind('\n')).map_or(0, |i| i + 1);
+            let line = text.get(ls..).and_then(|t| t.split('\n').next()).unwrap_or("");
+            let (a, b) = if a < b { (a.max(ls + edit::body_start(line)), b.min(ls + line.len())) } else { (a, b) };
+            let b = b.max(a);
             st.edit = Some(LinkEdit {
                 hash: h,
                 range: (a, b),

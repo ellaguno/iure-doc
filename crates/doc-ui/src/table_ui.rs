@@ -32,7 +32,7 @@ pub(crate) struct TableOut {
     pub rect: egui::Rect,
 }
 
-fn cell_id(base: Id, r: usize, c: usize) -> Id {
+pub(crate) fn cell_id(base: Id, r: usize, c: usize) -> Id {
     base.with(("cell", r, c))
 }
 
@@ -156,13 +156,14 @@ fn toolbar(
 }
 
 /// Dibuja la tabla. `focus_to`: celda que toma el foco este cuadro; `bar`: mostrar la barra con
-/// esa celda activa.
+/// esa celda activa. `select`: lo que se selecciona en `focus_to` (si no, el cursor va al final).
 pub(crate) fn show(
     ui: &mut Ui,
     base: Id,
     grid: &Grid,
     style: &EditorStyle,
     focus_to: Option<(usize, usize)>,
+    select: Option<(usize, usize)>,
     bar: Option<(usize, usize)>,
 ) -> TableOut {
     let mut g = grid.clone();
@@ -248,8 +249,11 @@ pub(crate) fn show(
                             ui.memory_mut(|m| m.request_focus(id));
                             let mut st = out.state;
                             let end = text.chars().count();
-                            st.cursor
-                                .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+                            let (a, b) = select.unwrap_or((end, end));
+                            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(a.min(end)),
+                                egui::text::CCursor::new(b.min(end)),
+                            )));
                             st.store(ui.ctx(), id);
                         }
                     });

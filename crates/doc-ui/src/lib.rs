@@ -663,7 +663,60 @@ fn analyze(text: &str) -> (Vec<Fmt>, Vec<wys::Span>) {
         }
         spans.push(Span { open: s0..shown, close: e0.saturating_sub(2)..e0, kind: Kind::Wiki });
     }
+    // Direcciones escritas tal cual (`https://…`), fuera del código y de otros enlaces: se ven como
+    // el enlace que son.
+    for r in bare_links(text) {
+        if let Some(x) = f.get_mut(r)
+            && x.iter().all(|x| !x.code && !x.link && !x.marker && !x.math)
+        {
+            x.iter_mut().for_each(|x| x.link = true);
+        }
+    }
     (f, spans)
+}
+
+/// Direcciones web escritas tal cual (`https://…`, `http://…`, `www.…`), en bytes, sin la
+/// puntuación que las sigue.
+pub(crate) fn bare_links(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut end = 0usize;
+    for (i, c) in text.char_indices() {
+        if out.len() >= 1_000 {
+            break;
+        }
+        if i < end || !matches!(c, 'h' | 'H' | 'w' | 'W') {
+            continue;
+        }
+        let rest = text.get(i..).unwrap_or("");
+        let starts = |p: &str| rest.get(..p.len()).is_some_and(|x| x.eq_ignore_ascii_case(p));
+        let Some(scheme) = ["https://", "http://", "www."].into_iter().find(|p| starts(p)) else { continue };
+        if text.get(..i).and_then(|t| t.chars().next_back()).is_some_and(|p| p.is_alphanumeric() || p == '/') {
+            continue;
+        }
+        let stop = |c: char| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '<' | '>' | '"' | '`' | '|' | '\\' | '«' | '»' | '“' | '”')
+        };
+        let mut url = rest.split(stop).next().unwrap_or("");
+        while let Some(last) = url.chars().next_back() {
+            let extra = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '…' => true,
+                ')' => url.matches(')').count() > url.matches('(').count(),
+                ']' => url.matches(']').count() > url.matches('[').count(),
+                _ => false,
+            };
+            if !extra {
+                break;
+            }
+            url = url.get(..url.len() - last.len_utf8()).unwrap_or("");
+        }
+        end = i + url.len().max(1);
+        if url.len() > scheme.len() && url.len() <= 8_192 {
+            out.push(i..i + url.len());
+        }
+    }
+    out
 }
 
 /// Enlaces `[[…]]` de una línea: (inicio, fin, dónde empieza lo que se ve), en bytes. Con `![[`, el
@@ -692,8 +745,8 @@ pub(crate) fn wiki_links(text: &str) -> Vec<(usize, usize, usize)> {
     out
 }
 
-/// El enlace bajo el byte `at`: el destino de un `[[…]]` (sin el alias) o la dirección de un
-/// `[texto](dirección)`.
+/// El enlace bajo el byte `at`: el destino de un `[[…]]` (sin el alias), la dirección de un
+/// `[texto](dirección)` o una dirección escrita tal cual (fuera del código).
 pub(crate) fn link_at(text: &str, at: usize) -> Option<String> {
     if let Some((s0, e0, _)) = wiki_links(text).into_iter().find(|(s0, e0, _)| (*s0..*e0).contains(&at)) {
         let inner = text.get(s0..e0)?.trim_start_matches('!').trim_start_matches("[[").trim_end_matches("]]");
@@ -702,13 +755,53 @@ pub(crate) fn link_at(text: &str, at: usize) -> Option<String> {
     }
     let parser = pulldown_cmark::Parser::new_ext(text, Options::ENABLE_TABLES).into_offset_iter();
     for (e, r) in parser {
-        if let Event::Start(Tag::Link { dest_url, .. }) = e
-            && r.contains(&at)
-        {
-            return Some(dest_url.to_string());
+        if !r.contains(&at) {
+            continue;
+        }
+        match e {
+            Event::Start(Tag::Link { link_type: pulldown_cmark::LinkType::Email, dest_url, .. }) => {
+                return Some(format!("mailto:{dest_url}"));
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => return Some(dest_url.to_string()),
+            Event::Start(Tag::CodeBlock(_)) | Event::Code(_) => return None,
+            _ => {}
         }
     }
-    None
+    let url = bare_links(text).into_iter().find(|r| r.contains(&at)).and_then(|r| text.get(r))?;
+    let web = url.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("http"));
+    Some(if web { url.to_string() } else { format!("https://{url}") })
+}
+
+/// El enlace que se ve en ese punto de la pantalla (el hueco a la derecha de una línea que acaba en
+/// un enlace no es el enlace).
+fn link_at_pos(text: &str, out: &egui::text_edit::TextEditOutput, p: egui::Pos2) -> Option<String> {
+    let p = p - out.galley_pos;
+    let cursor = out.galley.cursor_from_pos(p);
+    let caret = out.galley.pos_from_cursor(cursor);
+    if !caret.expand2(egui::vec2(caret.height(), 3.0)).contains(p.to_pos2()) {
+        return None;
+    }
+    let at = text.char_indices().nth(cursor.index.0).map_or(text.len(), |(b, _)| b);
+    link_at(text, at).or_else(|| link_at(text, at.saturating_sub(1)))
+}
+
+/// Ctrl+clic en un enlace (o un clic simple, si es solo para leer): lo abre la app.
+pub(crate) fn follow_links(ui: &Ui, text: &str, out: &egui::text_edit::TextEditOutput) {
+    if !(reading(ui) || ui.input(|i| i.modifiers.command)) {
+        return;
+    }
+    if out.response.hovered()
+        && let Some(p) = ui.input(|i| i.pointer.hover_pos())
+        && link_at_pos(text, out, p).is_some()
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if out.response.clicked()
+        && let Some(p) = ui.input(|i| i.pointer.interact_pos())
+        && let Some(l) = link_at_pos(text, out, p)
+    {
+        ui.data_mut(|d| d.insert_temp(link_slot(), l));
+    }
 }
 
 /// Color de una clase de sintaxis, con el tema: palabras clave en el acento, comentarios tenues.
@@ -1367,31 +1460,9 @@ pub(crate) fn field(
             changed = true;
         }
     }
-    if let Some(sp) = spell {
-        changed |= spell_menu(ui, id, text, sp, &out);
-    }
-    // Ctrl+clic en un enlace (o un clic simple, si es solo para leer): lo abre la app.
+    changed |= text_menu(ui, id, text, spell, &out);
+    follow_links(ui, text, &out);
     let reading = reading(ui);
-    if (reading || ui.input(|i| i.modifiers.command))
-        && out.response.hovered()
-        && let Some(pp) = ui.input(|i| i.pointer.hover_pos())
-    {
-        let cc = out.galley.cursor_from_pos(pp - out.galley_pos).index.0;
-        let at = text.char_indices().nth(cc).map_or(text.len(), |(b, _)| b);
-        if link_at(text, at).or_else(|| link_at(text, at.saturating_sub(1))).is_some() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-    }
-    if out.response.clicked()
-        && (reading || ui.input(|i| i.modifiers.command))
-        && let Some(pp) = ui.input(|i| i.pointer.interact_pos())
-    {
-        let cc = out.galley.cursor_from_pos(pp - out.galley_pos).index.0;
-        let at = text.char_indices().nth(cc).map_or(text.len(), |(b, _)| b);
-        if let Some(l) = link_at(text, at).or_else(|| link_at(text, at.saturating_sub(1))) {
-            ui.data_mut(|d| d.insert_temp(link_slot(), l));
-        }
-    }
     changed |= wys_ui::link_ui(ui, id, text, &out, want_link, reading);
     if menus && let Some((t, c)) = suggest::popup(ui, id, &out, text, notes) {
         *text = t;
@@ -1546,13 +1617,25 @@ fn paint_decos(
 /// Palabra mal escrita bajo el clic derecho: (bytes, palabra, sugerencias).
 type SpellHit = Option<(std::ops::Range<usize>, String, Vec<String>)>;
 
-/// Clic derecho sobre una palabra mal escrita: sugerencias, agregar al diccionario, ignorar.
-/// `true` si cambió el texto.
-fn spell_menu(ui: &Ui, id: Id, text: &mut String, sp: &Speller, out: &egui::text_edit::TextEditOutput) -> bool {
-    let menu_id = id.with("spell-menu");
+/// Lo que había bajo el clic derecho: el enlace y la palabra mal escrita. Se recuerda mientras el
+/// menú está abierto (el puntero ya no está encima).
+type MenuHit = (Option<String>, SpellHit);
+
+/// Clic derecho: sobre un enlace, abrirlo o copiarlo; sobre una palabra mal escrita, sugerencias,
+/// agregar al diccionario, ignorar. `true` si cambió el texto.
+pub(crate) fn text_menu(
+    ui: &Ui,
+    id: Id,
+    text: &mut String,
+    spell: Option<&Speller>,
+    out: &egui::text_edit::TextEditOutput,
+) -> bool {
+    let menu_id = id.with("text-menu");
     let resp = &out.response.response;
     if resp.secondary_clicked() {
-        let hit: SpellHit = ui.input(|i| i.pointer.interact_pos()).and_then(|p| {
+        let pos = ui.input(|i| i.pointer.interact_pos());
+        let link = pos.and_then(|p| link_at_pos(text, out, p));
+        let word: SpellHit = pos.zip(spell).and_then(|(p, sp)| {
             let c = out.galley.cursor_from_pos(p - out.galley_pos).index.0;
             let b = text.char_indices().nth(c).map_or(text.len(), |(i, _)| i);
             let f = formats(text);
@@ -1561,17 +1644,39 @@ fn spell_menu(ui: &Ui, id: Id, text: &mut String, sp: &Speller, out: &egui::text
             let sug = sp.suggest(&w);
             Some((r, w, sug))
         });
-        ui.data_mut(|d| d.insert_temp(menu_id, hit));
+        ui.data_mut(|d| d.insert_temp::<MenuHit>(menu_id, (link, word)));
     }
-    let hit: SpellHit = ui.data(|d| d.get_temp::<SpellHit>(menu_id)).flatten();
-    let Some((r, w, sug)) = hit else { return false };
+    let (link, word) = ui.data(|d| d.get_temp::<MenuHit>(menu_id)).unwrap_or_default();
+    if link.is_none() && word.is_none() {
+        return false;
+    }
     let mut changed = false;
     resp.context_menu(|ui| {
         let pick = iurefficient_ui::lang::pick;
+        if let Some(l) = &link {
+            if ui.button(pick("Open link", "Abrir enlace")).clicked() {
+                ui.data_mut(|d| d.insert_temp(link_slot(), l.clone()));
+                ui.close();
+            }
+            let mail = l.get(..7).filter(|p| p.eq_ignore_ascii_case("mailto:")).and_then(|_| l.get(7..));
+            let label = if mail.is_some() {
+                pick("Copy address", "Copiar dirección")
+            } else {
+                pick("Copy link", "Copiar enlace")
+            };
+            if ui.button(label).clicked() {
+                ui.ctx().copy_text(mail.map_or(l.as_str(), |m| m.split('?').next().unwrap_or(m)).to_string());
+                ui.close();
+            }
+        }
+        let (Some((r, w, sug)), Some(sp)) = (&word, spell) else { return };
+        if link.is_some() {
+            ui.separator();
+        }
         if sug.is_empty() {
             ui.weak(pick("No suggestions", "Sin sugerencias"));
         }
-        for s in &sug {
+        for s in sug {
             if ui.button(s).clicked() {
                 if text.get(r.clone()) == Some(w.as_str()) {
                     text.replace_range(r.clone(), s);
@@ -1582,11 +1687,11 @@ fn spell_menu(ui: &Ui, id: Id, text: &mut String, sp: &Speller, out: &egui::text
         }
         ui.separator();
         if ui.button(format!("{} «{w}»", pick("Add to dictionary", "Agregar al diccionario"))).clicked() {
-            sp.add(&w);
+            sp.add(w);
             ui.close();
         }
         if ui.button(pick("Ignore", "Ignorar")).clicked() {
-            sp.ignore(&w);
+            sp.ignore(w);
             ui.close();
         }
     });
@@ -1623,6 +1728,20 @@ mod tests {
     fn fmt_at(text: &str, needle: &str) -> Fmt {
         let i = text.find(needle).unwrap_or(0);
         formats(text)[i]
+    }
+
+    #[test]
+    fn bare_addresses_are_links() {
+        let t = "Ve https://x.mx/a_(b), (www.y.mx). `https://no.mx` [z](https://z.mx) <ana@x.mx> awww.no";
+        let at = |n: &str| link_at(t, t.find(n).unwrap_or(0) + 1);
+        assert_eq!(at("https://x").as_deref(), Some("https://x.mx/a_(b)"));
+        assert_eq!(at("www.y").as_deref(), Some("https://www.y.mx"));
+        assert_eq!(at("https://no"), None, "en código no");
+        assert_eq!(at("z](").as_deref(), Some("https://z.mx"));
+        assert_eq!(at("ana@").as_deref(), Some("mailto:ana@x.mx"));
+        assert_eq!(at("www.no"), None);
+        assert!(fmt_at(t, "https://x").link && !fmt_at(t, "https://no").link && !fmt_at(t, "Ve").link);
+        assert!(bare_links("https:// http://. www. é https://").is_empty());
     }
 
     #[test]

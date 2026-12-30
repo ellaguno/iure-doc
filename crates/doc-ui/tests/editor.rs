@@ -1541,3 +1541,69 @@ fn text_survives_a_glyph_atlas_rebuild() {
         assert_eq!(uvs(&g), uvs(&fresh), "glifos del atlas viejo en «{}»", g.text());
     }
 }
+
+/// Clic derecho en un enlace: «Copiar enlace» y «Abrir enlace» aunque el puntero ya esté en el menú,
+/// en un párrafo, una dirección escrita tal cual y una celda, al leer y al editar.
+#[test]
+fn right_click_on_a_link_copies_or_opens_it() {
+    iurefficient_ui::lang::set_lang(iurefficient_ui::lang::Lang::Es);
+    let table = "| [celda de tabla](https://x.mx/a) |\n|---|\n| b |\n";
+    for text in ["[Abrir la grabación](https://x.mx/a) hoy\n", "https://x.mx/a hoy\n", table] {
+        for read_only in [true, false] {
+            for (button, copies) in [("Copiar enlace", true), ("Abrir enlace", false)] {
+                let mut h = Harness::builder().with_size(egui::vec2(600.0, 300.0)).build_ui_state(
+                    move |ui, st: &mut LinkState| {
+                        let hooks = iure_doc_ui::Hooks { read_only, ..Default::default() };
+                        let out = iure_doc_ui::show_blocks_hooks(ui, Id::unique("menu"), &mut st.text, "", hooks);
+                        if let Some(l) = out.link {
+                            st.link = Some(l);
+                        }
+                    },
+                    LinkState { text: text.into(), link: None },
+                );
+                h.run();
+                let role = if text == table {
+                    egui::accesskit::Role::TextInput
+                } else {
+                    egui::accesskit::Role::MultilineTextInput
+                };
+                let r = h.get_all_by_role(role).next().map(|n| n.rect()).unwrap();
+                let p = egui::pos2(r.left() + 30.0, r.top() + 8.0);
+                h.event(egui::Event::PointerMoved(p));
+                for pressed in [true, false] {
+                    h.event(egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                h.run_steps(3);
+                assert!(h.query_by_label(button).is_some(), "sin menú: {text} {read_only}");
+                let b = h.get_by_label(button).rect().center();
+                h.event(egui::Event::PointerMoved(b));
+                h.run_steps(2);
+                let mut copied = false;
+                for pressed in [true, false] {
+                    h.event(egui::Event::PointerButton {
+                        pos: b,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                    h.step();
+                    copied |= h
+                        .output()
+                        .platform_output
+                        .commands
+                        .iter()
+                        .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "https://x.mx/a"));
+                }
+                h.run_steps(2);
+                assert_eq!(copied, copies, "{text} {read_only}");
+                assert_eq!(h.state().link.is_some(), !copies, "{text} {read_only}");
+                assert_eq!(h.state().text, text, "el texto no cambia");
+            }
+        }
+    }
+}

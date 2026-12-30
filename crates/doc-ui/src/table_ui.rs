@@ -282,7 +282,15 @@ pub(crate) fn show(
         }
     }
     let top = ui.cursor().min;
-    if let Some(rc) = focused.or(bar)
+    // Al leer no hay barra. Al editar aparece al soltar el botón: si empujara la tabla con el botón
+    // apretado, el clic (en un enlace, el del menú) caería en otra parte.
+    let bar_id = base.with("table-bar");
+    let shown = ui.data(|d| d.get_temp::<bool>(bar_id)).unwrap_or(false);
+    let bar = focused
+        .or(bar)
+        .filter(|_| !crate::reading(ui) && (shown || !ui.input(|i| i.pointer.any_down() || i.pointer.any_released())));
+    ui.data_mut(|d| d.insert_temp(bar_id, bar.is_some()));
+    if let Some(rc) = bar
         && let Some(n) = toolbar(ui, &mut g, rc, &mut changed, &mut raw)
     {
         focus_next = Some(n);
@@ -338,6 +346,8 @@ pub(crate) fn show(
                     if out.response.response.changed() {
                         changed = true;
                     }
+                    changed |= crate::text_menu(ui, id, text, None, &out);
+                    crate::follow_links(ui, text, &out);
                     if focus_to == Some((r, c)) {
                         ui.memory_mut(|m| m.request_focus(id));
                         let mut st = out.state;

@@ -555,8 +555,10 @@ pub(crate) fn link_ui(
 
     // Tarjeta: con el cursor (sin selección) en un enlace.
     let in_card = st.shown && pointer_in(st.rect);
+    // Con el menú del clic derecho abierto, la tarjeta estorba (ofrece lo mismo encima de él).
+    let menu = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&out.response.response));
     let link = sel
-        .filter(|(a, b)| a == b && !reading && (focused || in_card) && !crate::suggest::is_open(ui, id))
+        .filter(|(a, b)| a == b && !reading && !menu && (focused || in_card) && !crate::suggest::is_open(ui, id))
         .and_then(|(a, _)| marks.link_at(text, a));
     let Some(l) = link else {
         if st.shown {
@@ -567,7 +569,7 @@ pub(crate) fn link_ui(
     };
     let url = text.get(l.url.clone()).unwrap_or("").to_string();
     let label = text.get(l.label.clone()).unwrap_or("").to_string();
-    let (mut open, mut edit_it, mut remove) = (false, false, false);
+    let (mut open, mut copy, mut edit_it, mut remove) = (false, false, false, false);
     let area = egui::Area::new(id.with("wys-link-card"))
         .order(egui::Order::Foreground)
         .fixed_pos(anchor_of(l.whole.start))
@@ -581,6 +583,7 @@ pub(crate) fn link_ui(
                     }
                     ui.label(egui::RichText::new(shown).color(c.text_muted).small()).on_hover_text(&url);
                     open = ui.small_button(pick("Open", "Abrir")).clicked();
+                    copy = ui.small_button(pick("Copy", "Copiar")).clicked();
                     edit_it = ui.small_button(pick("Edit", "Editar")).clicked();
                     remove = ui
                         .small_button(pick("Remove", "Quitar"))
@@ -595,6 +598,9 @@ pub(crate) fn link_ui(
         if let Some(dest) = crate::link_at(text, l.label.start).or_else(|| crate::link_at(text, l.whole.start)) {
             ui.data_mut(|d| d.insert_temp(crate::link_slot(), dest));
         }
+        ui.memory_mut(|m| m.request_focus(id));
+    } else if copy {
+        ui.ctx().copy_text(url);
         ui.memory_mut(|m| m.request_focus(id));
     } else if edit_it {
         st.edit =
